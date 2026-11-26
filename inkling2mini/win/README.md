@@ -15,9 +15,11 @@ iGPU, running Windows 11 natively, with Vulkan compute and no ROCm. Started 2026
 
   | | this engine | llama.cpp b12774 Vulkan | llama.cpp b12774 CPU |
   |---|---|---|---|
-  | decode, short context | **38.0 tok/s** | 34.2 tok/s | 10.3 tok/s |
-  | decode at ~3k context | 25 tok/s | | 11.2 tok/s |
-  | prompt, 2,955 tokens | 485 tok/s (batched, 512-token chunks) | **487 tok/s** (pp2048) | 71.6 tok/s |
+  | decode, short context | **38.6 tok/s** | 34.2 tok/s | 10.3 tok/s |
+  | decode at ~3k context | **31.5 tok/s** | | 11.2 tok/s |
+  | prompt, 2,955 tokens | **517 tok/s** (batched, 512-token chunks) | 487 tok/s (pp2048) | 71.6 tok/s |
+  | prompt, 100,000 tokens | **138.7 tok/s** (721 s) | 62.1 tok/s (1,610 s) | |
+  | decode at 100K context | **13.7 tok/s** | 13.1 tok/s | |
 
   On AMD's driver 26.11.2 (2026-11-26). The older driver, 24.20.79.01, crashed llama.cpp's Vulkan matmuls
   ([E15–E22](docs/experiments.md)). The decode floor
@@ -40,6 +42,7 @@ build\inkling.exe --model ... --check --tokens 371,151451,149879 --n 3          
 build\inkling.exe --model ... --backend cpu --tokens ...                                 rem the CPU reference
 build\inkling.exe --model ... --check-prefill --tokens-file build\long.tokens --n 4      rem batched vs serial prompt
 build\inkling.exe --model ... --tokens-file build\long.tokens --profile                  rem GPU time per kernel group
+build\inkling.exe --model ... --tokens-file build\l100k.tokens --ctx 100096 --n 64          rem 100K context (E25)
 ```
 
 Needs the Vulkan SDK (glslc; `C:\VulkanSDK\1.4.363.1`), LLVM clang++ and VS Build Tools 2022, all installed on mss1.
@@ -61,7 +64,7 @@ python -I ref\compare.py out.json build\llama.json
 | [docs/model.md](docs/model.md) | the model's math as this engine computes it, the weight formats and the byte budget |
 | [docs/experiments.md](docs/experiments.md) | every run, failures included |
 | `engine/src/` | `gguf` (reader over a memory map), `model` (shapes, binding, the 48-visit schedule), `cpu_ref`, `engine` (Vulkan host), `vocab` (decoding), `main` (CLI) |
-| `engine/shaders/` | the compute kernels (GLSL → SPIR-V). Decode: `gemv` (f32 / Q8_0 / IQ4_NL, expert-indexed), `attn`, `conv`, `mix`, `topk`, `rmsnorm`, `headnorm`, `kvstore`, `embed`, `ew`. Prompt chunks: `gemm_cm` (quantised, matrix units), `gemm` (f32), `pattn`, `prow` and `pchunk` (per-row and per-element ops) |
+| `engine/shaders/` | the compute kernels (GLSL → SPIR-V). Decode: `gemv` (f32 / Q8_0 / IQ4_NL, expert-indexed), `attn_split` + `attn_merge` (split along the keys), `conv`, `mix`, `topk`, `rmsnorm`, `headnorm`, `kvstore`, `embed`, `ew`. Prompt chunks: `gemm_cm` (quantised, matrix units), `gemm` (f32), `pattn`, `prow` and `pchunk` (per-row and per-element ops) |
 | `ref/` | `llama_ref.py`, `compare.py`, `make_text.py` |
 | `tools/` | `gguf_dump.py` (header and tensor table, stdlib only), `sync.sh` |
 

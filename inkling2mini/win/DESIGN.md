@@ -64,7 +64,7 @@ experiments land, and the revision is recorded here.
 | M1 | GPU engine, decode path, the CPU reference's numbers to 1e-4 | **done** 2026-11-26: 3e-5, 38.8 tok/s |
 | M2 | Long context: past the 1,024 window and extent, greedy-identical to llama.cpp | **done** 2026-11-26 at 2,955 tokens |
 | M3 | Batched prompt processing (GEMM over a chunk of tokens, chunked attention), target ≥ 500 tok/s | **done** 2026-11-26 at **435 tok/s** (2,955 tokens), greedy-identical to llama.cpp; the last 15% to target moves to M4. 485 tok/s on driver 26.11.2 (E22) |
-| M4 | Decode toward the floor: fewer barriers, fused small ops, split-K attention for long contexts (30% of a token at 1.5k); prompt GEMM occupancy and GQA-shared prompt attention | |
+| M4 | Decode toward the floor: fewer barriers, fused small ops, split-K attention for long contexts (30% of a token at 1.5k); prompt GEMM occupancy and GQA-shared prompt attention | split-K, GQA-shared decode attention **done** 2026-11-26 (E24: 31.5 tok/s at 3k, 13.7 at 100K). Prompt attention at 100K is next: 138.7 tok/s there |
 | M4b | The official NVFP4 checkpoint (safetensors, FP4 E2M1 + FP8 scales) beside the GGUF, both profiled | |
 | M5 | Tokenizer (the `inkling2` pre-tokenizer and BPE merges) and the chat template, in the engine | |
 | M6 | An OpenAI-compatible server on mss1, reachable from the tailnet | |
@@ -80,6 +80,9 @@ experiments land, and the revision is recorded here.
   on CPU. At 2,955 tokens the two agree on every greedy token, but their top-5 log-probabilities differ by 0.28 nats on
   average. The BF16 checkpoint through transformers would settle how much of that is llama.cpp's, but it needs
   52 GB and a torch stack that isn't installed.
+- **Windows' GPU watchdog (TDR).** A submission running past ~2 s loses the device (E23). Prompt chunks are one submit a
+  visit, so the longest is one full-attention visit, ~0.35 s at 100K. A single kernel must still stay well under 2 s:
+  for contexts much past 100K, split `pattn` along the keys too.
 - **AMD's driver and cooperative matrices.** 24.20.79.01 crashed building some cooperative-matrix pipelines: this
   engine's with vector shared arrays (E13), and llama.cpp's f32/f16/q8_0 `mul_mm` (E18). 26.11.2 fixes llama.cpp's
   (E20). E13's vector arrays are untested on it; until they are, `gemm_cm` keeps scalar shared arrays.

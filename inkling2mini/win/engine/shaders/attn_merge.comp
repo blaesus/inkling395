@@ -1,0 +1,33 @@
+#version 460
+// Combine attn_split.comp's partials into each head's output, with the zero sink logit:
+//   M = max(0, m_s),  out = sum_s exp(m_s - M) o_s / (exp(-M) + sum_s exp(m_s - M) l_s)
+// A workgroup a head, a thread an output element.
+//   a0 partials [24][splits][2 + 128]  a1 out [24][128]  a8 step  u0 SWA window  u4 splits
+#include "common.glsl"
+#include "attn_split.glsl"
+
+layout(local_size_x = 128) in;
+
+const uint D = 128u;
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint d = gl_LocalInvocationID.x;
+    const uint pos = Step(pc.a[8]).pos;
+    const uint splits = pc.u[4];
+    uint lo, n, len;
+    split_keys(pos, pc.u[0], splits, lo, n, len);
+    const uint used = (n + len - 1u) / len;
+    F32 part = F32(pc.a[0]);
+    const uint b0 = h * splits * (2u + D);
+    float M = 0.0;
+    for (uint s = 0; s < used; ++s) M = max(M, part.v[b0 + s * (2u + D)]);
+    float l = exp(-M), o = 0.0;
+    for (uint s = 0; s < used; ++s) {
+        const uint b = b0 + s * (2u + D);
+        const float w = exp(part.v[b] - M);
+        l += w * part.v[b + 1u];
+        o += w * part.v[b + 2u + d];
+    }
+    F32(pc.a[1]).v[h * D + d] = o / l;
+}

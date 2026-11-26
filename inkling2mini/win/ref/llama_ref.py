@@ -19,6 +19,7 @@ def main():
     ap.add_argument("--n", type=int, default=16)
     ap.add_argument("--top", type=int, default=5)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--timeout", type=int, default=600, help="seconds; a 100K prompt needs more")
     a = ap.parse_args()
     src = open(a.tokens_file, encoding="utf-8").read() if a.tokens_file else a.tokens
     prompt = [int(t) for t in src.replace("[", "").replace("]", "").split(",") if t.strip()]
@@ -29,7 +30,7 @@ def main():
     }
     req = urllib.request.Request(a.url + "/completion", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with urllib.request.urlopen(req, timeout=a.timeout) as r:
         res = json.load(r)
     probs = res.get("completion_probabilities", [])
     out = {

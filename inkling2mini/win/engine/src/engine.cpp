@@ -61,6 +61,8 @@ std::vector<uint32_t> read_spv(const std::string & path) {
 // never overwrite ones its earliest query still needs (window + chunk - 1 positions are live at once).
 constexpr int kChunk = 512;
 constexpr int kRing = kWindow + kChunk;
+// decode attention: key ranges a kv head (attn_split.comp), sized so 8 x 64 workgroups cover a long context
+constexpr int kAttnSplits = 64;
 constexpr uint32_t kBatchFrom = 4;   // measured on mss1: 2 tokens 0.13 s batched / 0.08 s serial, 4: 0.16 / 0.17
 
 struct GTensor {
@@ -83,7 +85,11 @@ struct Engine::Impl {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;    // the one being recorded
     VkCommandBuffer dcmd = VK_NULL_HANDLE;   // decode: one token
-    VkCommandBuffer pcmd = VK_NULL_HANDLE;   // prefill: one chunk of up to kChunk tokens
+    VkCommandBuffer pcmd = VK_NULL_HANDLE;   // prefill: one chunk of up to kChunk tokens, the first segment
+    // A chunk is a chain of segments, one a visit, each its own submit: a whole chunk at 100K positions runs past
+    // Windows' 2 s GPU watchdog (TDR) in one submission.
+    std::vector<VkCommandBuffer> psegs;
+    bool recording_prefill = false;
     VkFence fence = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::map<std::string, VkPipeline> pipes;
@@ -121,6 +127,7 @@ struct Engine::Impl {
     size_t conv_bytes = 0;
     std::array<uint64_t, kVisits> kc{}, vc{};
     uint64_t scratch = 0;             // attention scores [24][max_ctx]
+    uint64_t attn_part = 0;           // split attention partials [24][kAttnSplits][2 + 128]
     uint64_t logits_addr = 0;
     uint64_t pstep_addr = 0;
     uint8_t * pstep_map = nullptr;
@@ -147,7 +154,7 @@ struct Engine::Impl {
     double prof_total[2] = {};
     long prof_submits[2] = {};
     static constexpr uint32_t kMaxStamps = 8192;
-    int cb_index() const { return cmd == pcmd ? 1 : 0; }
+    int cb_index() const { return recording_prefill ? 1 : 0; }
 
     void stamp() {
         if (!profile) return;
@@ -349,7 +356,7 @@ struct Engine::Impl {
         make_pipe("gemv_f32", "gemv", 0);
         make_pipe("gemv_q8_0", "gemv", 1);
         make_pipe("gemv_iq4_nl", "gemv", 2);
-        for (const char * n : {"ew", "rmsnorm", "headnorm", "conv", "kvstore", "attn", "mix", "topk", "embed"}) make_pipe(n, n);
+        for (const char * n : {"ew", "rmsnorm", "headnorm", "conv", "kvstore", "attn_split", "attn_merge", "mix", "topk", "embed"}) make_pipe(n, n);
         make_pipe("gemm_f32", "gemm", 0);
         make_pipe("gemm_q8_0", "gemm_cm", 1, 32);
         make_pipe("gemm_iq4_nl", "gemm_cm", 2, 32);
@@ -510,6 +517,7 @@ struct Engine::Impl {
             vc[v.slot] = alloc(arena_kv, rows * kKvDim * 2);
         }
         scratch = alloc(arena_kv, size_t(kHeads) * max_ctx * 4);
+        attn_part = alloc(arena_kv, size_t(kHeads) * kAttnSplits * (2 + kHeadDim) * 4);
         uint8_t * lh;
         logits_addr = alloc(arena_out, size_t(kVocab) * 4, &lh);
         logits_map = reinterpret_cast<const float *>(lh);
@@ -714,11 +722,18 @@ struct Engine::Impl {
         {
             Push p;
             p.a[0] = q; p.a[1] = r; p.a[2] = sinks; p.a[3] = G.rel_bias.q; p.a[4] = kc[slot]; p.a[5] = vc[slot];
-            p.a[6] = attn_raw; p.a[7] = scratch; p.a[8] = step_addr;
+            p.a[6] = attn_part; p.a[7] = scratch; p.a[8] = step_addr;
             p.u[0] = swa ? kWindow : 0; p.u[1] = uint32_t(max_ctx); p.u[2] = kHeads / kHeadsKv;
-            p.u[3] = swa ? kRing : 0;
+            p.u[3] = swa ? kRing : 0; p.u[4] = kAttnSplits;
             p.f[0] = 1.0f / std::sqrt(float(kHeadDim));
-            dispatch("attn", p, kHeads);
+            dispatch("attn_split", p, kHeadsKv, kAttnSplits);
+        }
+        barrier();
+        {
+            Push p;
+            p.a[0] = attn_part; p.a[1] = attn_raw; p.a[8] = step_addr;
+            p.u[0] = swa ? kWindow : 0; p.u[4] = kAttnSplits;
+            dispatch("attn_merge", p, kHeads);
         }
         barrier();
         const uint64_t attn = act(kQDim);
@@ -850,7 +865,7 @@ struct Engine::Impl {
 
     // ---------------------------------------------------------------- prefill
     //
-    // The same forward pass over a chunk of up to kChunk tokens, recorded once into pcmd. Every [token][width]
+    // The same forward pass over a chunk of up to kChunk tokens, recorded once into psegs. Every [token][width]
     // activation is a buffer of kChunk rows; the chunk's real size n (and its first position) is in the prompt
     // step buffer, so rows past n are never read. Matmuls are GEMMs (each weight read once a chunk), the MoE is a
     // GEMM per expert over the tokens routed to it, attention is a tiled online-softmax kernel. A visit's
@@ -1127,8 +1142,28 @@ struct Engine::Impl {
         return lout;
     }
 
+    // end the prefill segment being recorded and start the next, ordered after it by a barrier
+    void next_segment() {
+        VK(vkEndCommandBuffer(cmd));
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        VK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+        psegs.push_back(cmd);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VK(vkBeginCommandBuffer(cmd, &bi));
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+
     void record_prefill() {
+        recording_prefill = true;
         cmd = pcmd;
+        psegs.assign(1, pcmd);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK(vkBeginCommandBuffer(cmd, &bi));
         stamp_begin();
@@ -1171,6 +1206,7 @@ struct Engine::Impl {
                 barrier();
             }
             x = p_layer(v, x, blks, msgs);
+            next_segment();
         }
 
         // only the chunk's last token goes through the output head: copy its rows out, then the decode kernels
@@ -1208,9 +1244,11 @@ struct Engine::Impl {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
         VK(vkEndCommandBuffer(cmd));
+        recording_prefill = false;
         size_t kept = 0;
         for (int b : arenas[arena_pp].blocks) kept += blocks[b].used;
-        std::fprintf(stderr, "engine: prefill recorded, chunks of %d tokens, %.0f MB kept streams\n", kChunk, kept / 1e6);
+        std::fprintf(stderr, "engine: prefill recorded, chunks of %d tokens in %zu submits, %.0f MB kept streams\n", kChunk,
+                     psegs.size(), kept / 1e6);
     }
 
     // run the prompt in chunks; logits gets the last token's
@@ -1231,10 +1269,12 @@ struct Engine::Impl {
                 const uint32_t t = uint32_t(tokens[c0 + i]);
                 std::memcpy(pstep_map + 16 + 4 * i, &t, 4);
             }
-            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            si.commandBufferCount = 1;
-            si.pCommandBuffers = &pcmd;
-            VK(vkQueueSubmit(queue, 1, &si, fence));
+            for (size_t i = 0; i < psegs.size(); ++i) {
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &psegs[i];
+                VK(vkQueueSubmit(queue, 1, &si, i + 1 == psegs.size() ? fence : VK_NULL_HANDLE));
+            }
             VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
             VK(vkResetFences(dev, 1, &fence));
             collect(1);
