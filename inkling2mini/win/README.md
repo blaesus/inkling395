@@ -21,13 +21,16 @@ iGPU, running Windows 11 natively, with Vulkan compute and no ROCm. Started 2026
   | prompt, 100,000 tokens | **138.7 tok/s** (721 s) | 62.1 tok/s (1,610 s) | |
   | decode at 100K context | **13.7 tok/s** | 13.1 tok/s | |
 
+  The official checkpoint (NVFP4 + MXFP8 experts, BF16 elsewhere; `--model <its directory>`) reads ~40% more bytes per
+  token than the GGUF. It runs at 24.7 tok/s decode and 385 tok/s on the long prompt, greedy-identical to the CPU
+  reference ([E26–E29](docs/experiments.md)).
+
   On AMD's driver 26.11.2 (2026-11-26). The older driver, 24.20.79.01, crashed llama.cpp's Vulkan matmuls
   ([E15–E22](docs/experiments.md)). The decode floor
   from the bytes is ~16 ms (~64 tok/s); at short context this engine is at 25.8 ms a token. `--profile` prints where
   the GPU time goes, per kernel group ([E11](docs/experiments.md)).
-- **Not yet** ([milestones](DESIGN.md#milestones)): decode and prompt tuning (M4), the official NVFP4 checkpoint
-  (M4b), the tokenizer and chat template (M5: prompts come in as token ids), and a server (M6). There is no vision and
-  no drafter.
+- **Not yet** ([milestones](DESIGN.md#milestones)): decode and prompt tuning (M4), the tokenizer and chat template
+  (M5: prompts come in as token ids), and a server (M6). There is no vision and no drafter.
 
 ## How to use
 
@@ -43,6 +46,8 @@ build\inkling.exe --model ... --backend cpu --tokens ...                        
 build\inkling.exe --model ... --check-prefill --tokens-file build\long.tokens --n 4      rem batched vs serial prompt
 build\inkling.exe --model ... --tokens-file build\long.tokens --profile                  rem GPU time per kernel group
 build\inkling.exe --model ... --tokens-file build\l100k.tokens --ctx 100096 --n 64          rem 100K context (E25)
+build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --tokens ...              rem the official checkpoint
+build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --nvfp4-as-mxfp4 ...      rem its NVFP4 as MXFP4 (E29)
 ```
 
 Needs the Vulkan SDK (glslc; `C:\VulkanSDK\1.4.363.1`), LLVM clang++ and VS Build Tools 2022, all installed on mss1.
@@ -63,7 +68,7 @@ python -I ref\compare.py out.json build\llama.json
 | [DESIGN.md](DESIGN.md) | target, budgets, decisions, milestones, risks |
 | [docs/model.md](docs/model.md) | the model's math as this engine computes it, the weight formats and the byte budget |
 | [docs/experiments.md](docs/experiments.md) | every run, failures included |
-| `engine/src/` | `gguf` (reader over a memory map), `model` (shapes, binding, the 48-visit schedule), `cpu_ref`, `engine` (Vulkan host), `vocab` (decoding), `main` (CLI) |
+| `engine/src/` | `gguf` (reader over a memory map), `official` (the safetensors checkpoint, imported as GGUF; `json.h`), `model` (shapes, binding, the 48-visit schedule), `cpu_ref`, `engine` (Vulkan host), `vocab` (decoding), `main` (CLI) |
 | `engine/shaders/` | the compute kernels (GLSL → SPIR-V). Decode: `gemv` (f32 / Q8_0 / IQ4_NL, expert-indexed), `attn_split` + `attn_merge` (split along the keys), `conv`, `mix`, `topk`, `rmsnorm`, `headnorm`, `kvstore`, `embed`, `ew`. Prompt chunks: `gemm_cm` (quantised, matrix units), `gemm` (f32), `pattn`, `prow` and `pchunk` (per-row and per-element ops) |
 | `ref/` | `llama_ref.py`, `compare.py`, `make_text.py` |
 | `tools/` | `gguf_dump.py` (header and tensor table, stdlib only), `sync.sh` |

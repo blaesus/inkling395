@@ -9,7 +9,7 @@
 //   3 TOPK     workgroup t (128 threads used), as topk.comp, ids/weights [T][8]
 //              a0 logits [T][128]  a1 bias  a2 ids  a3 weights  f0 route scale
 //   4 EMBED    workgroup (block of 256 elements, t): out[t] = dequant(token_embd[tokens[t]])
-//              a0 quants  a1 scales  a2 out  u0 length
+//              a0 quants (or bf16 rows)  a1 scales  a2 out  u0 length  u1 1 = BF16
 //   5 LAST     copy row n-1 of up to 5 [T][len] buffers to single-row buffers: a[2i] src, a[2i+1] dst, u0 len, u1 count
 // a11 is always the prompt step.
 #include "common.glsl"
@@ -135,6 +135,11 @@ void main() {
         const uint i = gl_WorkGroupID.x * 256u + tid;
         if (i >= len) return;
         const uint tok = ps.tokens[t];
+        if (pc.u[1] != 0u) {   // BF16 table
+            const uint w = U32(pc.a[0] + uint64_t(tok) * len * 2ul).v[i >> 1];
+            F32(pc.a[2] + uint64_t(t) * len * 4ul).v[i] = (i & 1u) != 0u ? bf16_hi(w) : bf16_lo(w);
+            return;
+        }
         const uint w = U32(pc.a[0] + uint64_t(tok) * len).v[i >> 2];
         const int q = int(unpack8(int(w))[i & 3u]);
         const float d = float(H16(pc.a[1] + uint64_t(tok) * (len / 32u) * 2ul).v[i >> 5]);

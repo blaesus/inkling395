@@ -2,8 +2,11 @@
 // y[z][row] (+)= W_e[row] . x[z], one 64-lane group per row, four rows a workgroup.
 // FMT 0: f32 rows. FMT 1: Q8_0, repacked as int8 quants (row-major, 32 a block) then f16 scales.
 // FMT 2: IQ4_NL, repacked as 16 nibble bytes a block (low nibble element i, high i + 16) then f16 scales.
-//   a0 quants (or f32 rows)  a1 scales  a2 x  a3 y  a4 expert ids (uint per z, 0 = none)
-//   a5 quant bytes per expert  a6 scale bytes per expert
+// FMT 3: BF16 rows. FMT 4: NVFP4, 8 nibble bytes a block of 16 (element order) then E4M3 scale bytes, the sum
+// times the expert's global scale. FMT 5: MXFP8, E4M3 bytes then an E8M0 scale byte a block of 32.
+// FMT 6: MXFP4, 16 nibble bytes a block of 32 (element order) then an E8M0 scale byte.
+//   a0 quants (or f32 / bf16 rows)  a1 scales  a2 x  a3 y  a4 expert ids (uint per z, 0 = none)
+//   a5 quant bytes per expert  a6 scale bytes per expert  a7 NVFP4 global scales [experts] (0 = none)
 //   u0 n_in  u1 n_out  u2 x stride per z (floats)  u3 y stride per z (floats)  u4 accumulate into y
 #include "common.glsl"
 
@@ -12,6 +15,7 @@ layout(local_size_x = 256) in;
 
 shared float part[64];
 shared float lut[16];
+shared float e4[256];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -26,6 +30,8 @@ void main() {
         const float kv[16] = float[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
         lut[tid] = kv[tid];
     }
+    if ((FMT == 4 || FMT == 6) && tid < 16) lut[tid] = kE2m1[tid];
+    if (FMT == 4 || FMT == 5) e4[tid] = e4m3_to_f32(tid);
     barrier();
 
     const uint e = pc.a[4] != 0 ? U32(pc.a[4]).v[z] : 0u;
@@ -43,6 +49,45 @@ void main() {
             for (uint i = lane; i < nw; i += 64u) {
                 const vec4 wv = vec4(unpack8(int(q.v[i])));
                 acc += float(s.v[i >> 3]) * dot(wv, x.v[i]);
+            }
+        } else if (FMT == 3) {
+            const uint nv = n_in / 4u;
+            U32 q = U32(pc.a[0] + uint64_t(e) * pc.a[5] + uint64_t(row) * n_in * 2ul);
+            for (uint i = lane; i < nv; i += 64u) {
+                const uint w0 = q.v[2u * i], w1 = q.v[2u * i + 1u];
+                acc += dot(vec4(bf16_lo(w0), bf16_hi(w0), bf16_lo(w1), bf16_hi(w1)), x.v[i]);
+            }
+        } else if (FMT == 4) {
+            const uint nw = n_in / 8u;
+            U32 q = U32(pc.a[0] + uint64_t(e) * pc.a[5] + uint64_t(row) * nw * 4ul);
+            const uint64_t sb = pc.a[1] + uint64_t(e) * pc.a[6];
+            const uint s0 = row * (n_in / 16u);
+            for (uint i = lane; i < nw; i += 64u) {
+                const uint w = q.v[i];
+                const vec4 lo = vec4(lut[w & 15u], lut[(w >> 4) & 15u], lut[(w >> 8) & 15u], lut[(w >> 12) & 15u]);
+                const vec4 hi = vec4(lut[(w >> 16) & 15u], lut[(w >> 20) & 15u], lut[(w >> 24) & 15u], lut[w >> 28]);
+                acc += e4[byte_at(sb, s0 + (i >> 1))] * (dot(lo, x.v[2u * i]) + dot(hi, x.v[2u * i + 1u]));
+            }
+        } else if (FMT == 5) {
+            const uint nw = n_in / 4u;
+            U32 q = U32(pc.a[0] + uint64_t(e) * pc.a[5] + uint64_t(row) * nw * 4ul);
+            const uint64_t sb = pc.a[1] + uint64_t(e) * pc.a[6];
+            const uint s0 = row * (n_in / 32u);
+            for (uint i = lane; i < nw; i += 64u) {
+                const uint w = q.v[i];
+                const vec4 wv = vec4(e4[w & 255u], e4[(w >> 8) & 255u], e4[(w >> 16) & 255u], e4[w >> 24]);
+                acc += e8m0_to_f32(byte_at(sb, s0 + (i >> 3))) * dot(wv, x.v[i]);
+            }
+        } else if (FMT == 6) {
+            const uint nw = n_in / 8u;
+            U32 q = U32(pc.a[0] + uint64_t(e) * pc.a[5] + uint64_t(row) * nw * 4ul);
+            const uint64_t sb = pc.a[1] + uint64_t(e) * pc.a[6];
+            const uint s0 = row * (n_in / 32u);
+            for (uint i = lane; i < nw; i += 64u) {
+                const uint w = q.v[i];
+                const vec4 lo = vec4(lut[w & 15u], lut[(w >> 4) & 15u], lut[(w >> 8) & 15u], lut[(w >> 12) & 15u]);
+                const vec4 hi = vec4(lut[(w >> 16) & 15u], lut[(w >> 20) & 15u], lut[(w >> 24) & 15u], lut[w >> 28]);
+                acc += e8m0_to_f32(byte_at(sb, s0 + (i >> 2))) * (dot(lo, x.v[2u * i]) + dot(hi, x.v[2u * i + 1u]));
             }
         } else {
             const uint nw = n_in / 8u;
@@ -66,6 +111,7 @@ void main() {
         const uint first = rloc * per;
         float t = 0.0;
         for (uint k = 0; k < per; ++k) t += part[first + k];
+        if (FMT == 4 && pc.a[7] != 0) t *= F32(pc.a[7]).v[e];
         F32 y = F32(pc.a[3] + uint64_t(z) * pc.u[3] * 4ul);
         if (pc.u[4] != 0) t += y.v[row];
         y.v[row] = t;

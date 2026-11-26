@@ -5,6 +5,8 @@
 //   inkling --model M.gguf --check-prefill --tokens-file F [--n 8]   batched prefill against one token at a time
 //
 // The GPU backend runs the prompt in batched chunks; --serial runs it one token at a time instead.
+// --model takes a GGUF file or the official checkpoint's directory; --nvfp4-as-mxfp4 (official only) requantises
+// its NVFP4 experts to MXFP4 at load, as AMD's ROCm blog does for MI350, to measure what that costs here.
 //
 // Greedy decoding. --json writes, per generated position, the chosen token and the top log-probabilities,
 // for ref/compare.py to set beside llama.cpp's.
@@ -27,6 +29,7 @@ struct Args {
     std::string model, json, tokens, tokens_file, backend = "gpu";
     int n = 32, top = 5, ctx = 4096;
     bool check = false, check_prefill = false, quiet = false, serial = false, profile = false;
+    bool mxfp4 = false;     // --nvfp4-as-mxfp4: the official checkpoint's NVFP4 experts requantised to MXFP4
 };
 
 Args parse(int argc, char ** argv) {
@@ -48,6 +51,7 @@ Args parse(int argc, char ** argv) {
         else if (k == "--check") a.check = true;
         else if (k == "--check-prefill") a.check_prefill = true;
         else if (k == "--serial") a.serial = true;
+        else if (k == "--nvfp4-as-mxfp4") a.mxfp4 = true;
         else if (k == "--profile") a.profile = true;
         else if (k == "--quiet") a.quiet = true;
         else fail("unknown argument " + k);
@@ -249,7 +253,7 @@ int main(int argc, char ** argv) {
         INK_CHECK(!prompt.empty(), "no prompt tokens (--tokens or --tokens-file)");
 
         double t0 = now_s();
-        Model m(a.model);
+        Model m(a.model, a.mxfp4);
         Vocab vocab(m.file());
         std::fprintf(stderr, "model mapped in %.2f s, %zu tensors\n", now_s() - t0, m.file().tensors().size());
 

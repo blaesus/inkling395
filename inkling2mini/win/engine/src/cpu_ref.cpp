@@ -159,11 +159,13 @@ CpuRef::Vec CpuRef::moe(const Layer & L, const Vec & x, const Trace & tr, int vi
         const int e = ids[k];
         const float wk = probs[e] / wsum * m_.hp.route_scale;
         matvec(L.gate_up_exps, x.data(), gu.data(), kEmbd, 2 * kFf, size_t(e) * gu_bytes);
+        if (!L.gate_up_exps.t->gscale.empty()) for (float & v : gu) v *= L.gate_up_exps.t->gscale[size_t(e)];   // NVFP4
         for (int i = 0; i < kFf; ++i) {
             const float g = gu[i], u = gu[kFf + i];
             act[i] = beta * std::tanh(g / beta) * sigmoid(g) * (lb * std::tanh(u / lb));
         }
         matvec(L.down_exps, act.data(), y.data(), kFf, kEmbd, size_t(e) * dn_bytes);
+        if (!L.down_exps.t->gscale.empty()) for (float & v : y) v *= L.down_exps.t->gscale[size_t(e)];
         for (int i = 0; i < kEmbd; ++i) out[i] += y[i] * wk;
     }
     return out;

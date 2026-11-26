@@ -69,7 +69,22 @@ struct GTensor {
     uint32_t type = 0;
     uint64_t q = 0, s = 0;
     uint64_t q_expert = 0, s_expert = 0;   // bytes per expert (3D tensors)
+    uint64_t g = 0;                        // NVFP4: f32 global scale an expert
 };
+
+// the kernels' format for a weight type (the FMT specialisation of gemv, gemm_cm and the pipeline suffix)
+inline const char * fmt_name(uint32_t type) {
+    switch (type) {
+        case GGML_F32:    return "f32";
+        case GGML_Q8_0:   return "q8_0";
+        case GGML_IQ4_NL: return "iq4_nl";
+        case GGML_BF16:   return "bf16";
+        case INK_NVFP4:   return "nvfp4";
+        case INK_MXFP8:   return "mxfp8";
+        case INK_MXFP4:   return "mxfp4";
+        default:          fail("engine: no kernel for weight type " + std::to_string(type));
+    }
+}
 
 } // namespace
 
@@ -356,10 +371,18 @@ struct Engine::Impl {
         make_pipe("gemv_f32", "gemv", 0);
         make_pipe("gemv_q8_0", "gemv", 1);
         make_pipe("gemv_iq4_nl", "gemv", 2);
+        make_pipe("gemv_bf16", "gemv", 3);
+        make_pipe("gemv_nvfp4", "gemv", 4);
+        make_pipe("gemv_mxfp8", "gemv", 5);
+        make_pipe("gemv_mxfp4", "gemv", 6);
         for (const char * n : {"ew", "rmsnorm", "headnorm", "conv", "kvstore", "attn_split", "attn_merge", "mix", "topk", "embed"}) make_pipe(n, n);
         make_pipe("gemm_f32", "gemm", 0);
         make_pipe("gemm_q8_0", "gemm_cm", 1, 32);
         make_pipe("gemm_iq4_nl", "gemm_cm", 2, 32);
+        make_pipe("gemm_bf16", "gemm_cm", 3, 32);
+        make_pipe("gemm_nvfp4", "gemm_cm", 4, 32);
+        make_pipe("gemm_mxfp8", "gemm_cm", 5, 32);
+        make_pipe("gemm_mxfp4", "gemm_cm", 6, 32);
         for (const char * n : {"pattn", "prow", "pchunk"}) make_pipe(n, n);
     }
 
@@ -443,32 +466,45 @@ struct Engine::Impl {
         g.type = t.type;
         const int64_t rows = t.ne[1] * t.ne[2] * t.ne[3];
         const int64_t per_expert = t.ne[1];
-        if (t.type == GGML_F32) {
+        if (t.type == GGML_F32 || t.type == GGML_BF16) {
+            const size_t es = t.type == GGML_F32 ? 4 : 2;
             uint8_t * host;
             g.q = alloc(arena_weights, t.nbytes, &host);
-            std::memcpy(host, t.data, t.nbytes);
-            g.q_expert = size_t(per_expert) * t.ne[0] * 4;
+            tp.parallel_for(rows, [&](int64_t r) {
+                const size_t rb = size_t(t.ne[0]) * es;
+                std::memcpy(host + size_t(r) * rb, t.data + size_t(r) * rb, rb);
+            }, 256);
+            g.q_expert = size_t(per_expert) * t.ne[0] * es;
             return g;
         }
-        const int64_t nb = t.ne[0] / 32;
-        const size_t qblock = t.type == GGML_Q8_0 ? 32 : 16;
-        const size_t src_block = t.type == GGML_Q8_0 ? 34 : 18;
+        // blocks: Q8_0 / IQ4_NL have an f16 scale first, NVFP4 / MXFP8 / MXFP4 a one-byte scale (E4M3 / E8M0)
+        const int64_t bel = t.type == INK_NVFP4 ? 16 : 32;
+        const int64_t nb = t.ne[0] / bel;
+        const size_t qblock = t.type == GGML_Q8_0 ? 32 : t.type == GGML_IQ4_NL ? 16 : t.type == INK_NVFP4 ? 8
+                            : t.type == INK_MXFP4 ? 16 : 32;
+        const size_t sb = (t.type == GGML_Q8_0 || t.type == GGML_IQ4_NL) ? 2 : 1;
+        const size_t src_block = sb + qblock;
         const size_t qbytes = size_t(rows * nb) * qblock;
-        const size_t sbytes = size_t(rows * nb) * 2;
+        const size_t sbytes = size_t(rows * nb) * sb;
         uint8_t * qh;
         uint8_t * sh;
         g.q = alloc(arena_weights, qbytes, &qh);
         g.s = alloc(arena_weights, sbytes, &sh);
         g.q_expert = size_t(per_expert * nb) * qblock;
-        g.s_expert = size_t(per_expert * nb) * 2;
+        g.s_expert = size_t(per_expert * nb) * sb;
         const uint8_t * src = t.data;
         tp.parallel_for(rows, [&](int64_t r) {
             for (int64_t b = 0; b < nb; ++b) {
                 const uint8_t * blk = src + size_t(r * nb + b) * src_block;
-                std::memcpy(qh + size_t(r * nb + b) * qblock, blk + 2, qblock);
-                std::memcpy(sh + size_t(r * nb + b) * 2, blk, 2);
+                std::memcpy(qh + size_t(r * nb + b) * qblock, blk + sb, qblock);
+                std::memcpy(sh + size_t(r * nb + b) * sb, blk, sb);
             }
         }, 64);
+        if (!t.gscale.empty()) {
+            uint8_t * gh;
+            g.g = alloc(arena_weights, t.gscale.size() * 4, &gh);
+            std::memcpy(gh, t.gscale.data(), t.gscale.size() * 4);
+        }
         return g;
     }
 
@@ -561,8 +597,8 @@ struct Engine::Impl {
         p.a[5] = w.q_expert; p.a[6] = w.s_expert;
         p.u[0] = uint32_t(n_in); p.u[1] = uint32_t(n_out); p.u[2] = uint32_t(x_stride); p.u[3] = uint32_t(y_stride);
         p.u[4] = accumulate ? 1 : 0;
-        const char * pipe = w.type == GGML_F32 ? "gemv_f32" : w.type == GGML_Q8_0 ? "gemv_q8_0" : "gemv_iq4_nl";
-        dispatch(pipe, p, uint32_t((n_out + 3) / 4), uint32_t(nz));
+        p.a[7] = w.g;
+        dispatch((std::string("gemv_") + fmt_name(w.type)).c_str(), p, uint32_t((n_out + 3) / 4), uint32_t(nz));
     }
 
     void ew(uint32_t op, uint32_t n, std::initializer_list<uint64_t> addrs, std::initializer_list<uint32_t> us = {},
@@ -807,7 +843,7 @@ struct Engine::Impl {
         {
             Push p;
             p.a[0] = tok_embd.q; p.a[1] = tok_embd.s; p.a[2] = e; p.a[3] = step_addr;
-            p.u[0] = kEmbd;
+            p.u[0] = kEmbd; p.u[1] = tok_embd.type == GGML_BF16 ? 1 : 0;
             dispatch("embed", p, kEmbd / 256);
         }
         barrier();
@@ -889,7 +925,9 @@ struct Engine::Impl {
         p.a[6] = w.q_expert; p.a[7] = w.s_expert; p.a[8] = pstep_addr;
         p.u[0] = uint32_t(n_in); p.u[1] = uint32_t(n_out); p.u[2] = uint32_t(x_stride); p.u[3] = uint32_t(y_stride);
         p.u[4] = uint32_t(xsel);
-        const char * pipe = w.type == GGML_F32 ? "gemm_f32" : w.type == GGML_Q8_0 ? "gemm_q8_0" : "gemm_iq4_nl";
+        p.a[9] = w.g;
+        const std::string pipe_s = std::string("gemm_") + fmt_name(w.type);
+        const char * pipe = pipe_s.c_str();
         const uint32_t bm = w.type == GGML_F32 ? 64 : 128;   // gemm (f32 FMA) tiles 64 rows, gemm_cm 128
         dispatch(pipe, p, uint32_t((n_out + bm - 1) / bm), uint32_t(kChunk / 64), offs ? uint32_t(kExperts) : 1u);
     }
@@ -1173,7 +1211,7 @@ struct Engine::Impl {
         {
             Push p;
             p.a[0] = tok_embd.q; p.a[1] = tok_embd.s; p.a[2] = e;
-            p.u[0] = kEmbd;
+            p.u[0] = kEmbd; p.u[1] = tok_embd.type == GGML_BF16 ? 1 : 0;
             p_row(4, p, kEmbd / 256, kChunk);
         }
         barrier();

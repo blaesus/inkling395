@@ -95,7 +95,8 @@ struct Visit {
 
 class Model {
 public:
-    explicit Model(const std::string & path);
+    // a GGUF file, or the official checkpoint's directory (optionally with its NVFP4 experts requantised to MXFP4)
+    explicit Model(const std::string & path, bool nvfp4_as_mxfp4 = false);
 
     const Gguf & file() const { return *gguf_; }
     HParams hp;

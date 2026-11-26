@@ -3,8 +3,12 @@
 // column rules), for quantised weights. A workgroup computes 128 rows x 64 columns. Each step of 32 along K, the
 // weights are dequantised to f16 and the activations converted to f16 in shared memory. Then 8 subgroups of 32
 // (required subgroup size) each multiply a 32 x 32 piece with 16x16x16 cooperative matrices, accumulating in f32.
-// FMT 1 Q8_0 (int8 quants, f16 scales), 2 IQ4_NL (nibble bytes, f16 scales).
+// FMT 1 Q8_0 (int8 quants, f16 scales), 2 IQ4_NL (nibble bytes, f16 scales), 3 BF16 rows, 4 NVFP4 (nibble bytes in
+// element order, an E4M3 scale byte a 16, and a global scale an expert applied at write-out, so the f16 weights
+// stay in range), 5 MXFP8 (E4M3 bytes, an E8M0 scale byte a 32), 6 MXFP4 (nibble bytes in element order, an E8M0
+// scale byte a 32).
 //   a0 quants  a1 scales  a2 X  a3 Y  a4 offs  a5 list  a6 quant bytes per expert  a7 scale bytes per expert  a8 pstep
+//   a9 NVFP4 global scales [experts] (0 = none)
 //   u0 n_in  u1 n_out  u2 X row stride (floats)  u3 Y row stride (floats)  u4 X row select
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -24,6 +28,7 @@ shared float Cs[8u * 256u];        // a 16 x 16 staging tile a subgroup, column-
 shared uint xrow[BN];
 shared uint yrow[BN];
 shared float lut[16];
+shared float e4[256];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -59,6 +64,8 @@ void main() {
         const float kv[16] = float[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
         lut[tid] = kv[tid];
     }
+    if ((FMT == 4 || FMT == 6) && tid < 16u) lut[tid] = kE2m1[tid];
+    if (FMT == 4 || FMT == 5) e4[tid] = e4m3_to_f32(tid);
     barrier();
 
     const uint64_t qbase = pc.a[0] + uint64_t(e) * pc.a[6];
@@ -78,16 +85,33 @@ void main() {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = c00, c10 = c00, c11 = c00;
 
     // the raw inputs of one K step, held in registers: loaded for step kb+1 while step kb multiplies
-    uint qw[4];
+    uint qw[8];
     float d = 0.0;
     vec4 xa = vec4(0.0), xb = vec4(0.0);
     const bool wok = wr < n_out, xok = xr != NONE;
     #define LOAD(kb_) {                                                                                    \
         if (wok) {                                                                                         \
-            d = float(H16(sbase).v[wr * nb + (kb_)]);                                                      \
-            U32 q = FMT == 1 ? U32(qbase + uint64_t(wr) * n_in + (kb_) * 32u + wh * 16u)                   \
-                             : U32(qbase + uint64_t(wr) * nb * 16ul + (kb_) * 16u);                        \
-            qw[0] = q.v[0]; qw[1] = q.v[1]; qw[2] = q.v[2]; qw[3] = q.v[3];                                \
+            if (FMT == 3) {                                                                                \
+                U32 q = U32(qbase + (uint64_t(wr) * n_in + (kb_) * 32u + wh * 16u) * 2ul);                 \
+                for (uint w_ = 0; w_ < 8u; ++w_) qw[w_] = q.v[w_];                                         \
+            } else if (FMT == 4) {                                                                         \
+                d = e4[byte_at(sbase, wr * (n_in / 16u) + (kb_) * 2u + wh)];                               \
+                U32 q = U32(qbase + uint64_t(wr) * (n_in / 2u) + (kb_) * 16u + wh * 8u);                   \
+                qw[0] = q.v[0]; qw[1] = q.v[1];                                                            \
+            } else if (FMT == 6) {                                                                         \
+                d = e8m0_to_f32(byte_at(sbase, wr * nb + (kb_)));                                          \
+                U32 q = U32(qbase + uint64_t(wr) * (n_in / 2u) + (kb_) * 16u + wh * 8u);                   \
+                qw[0] = q.v[0]; qw[1] = q.v[1];                                                            \
+            } else if (FMT == 5) {                                                                         \
+                d = e8m0_to_f32(byte_at(sbase, wr * nb + (kb_)));                                          \
+                U32 q = U32(qbase + uint64_t(wr) * n_in + (kb_) * 32u + wh * 16u);                         \
+                qw[0] = q.v[0]; qw[1] = q.v[1]; qw[2] = q.v[2]; qw[3] = q.v[3];                            \
+            } else {                                                                                       \
+                d = float(H16(sbase).v[wr * nb + (kb_)]);                                                  \
+                U32 q = FMT == 1 ? U32(qbase + uint64_t(wr) * n_in + (kb_) * 32u + wh * 16u)               \
+                                 : U32(qbase + uint64_t(wr) * nb * 16ul + (kb_) * 16u);                    \
+                qw[0] = q.v[0]; qw[1] = q.v[1]; qw[2] = q.v[2]; qw[3] = q.v[3];                            \
+            }                                                                                              \
         }                                                                                                  \
         if (xok) {                                                                                         \
             V4 x = V4(pc.a[2] + (uint64_t(xr) * pc.u[2] + (kb_) * 32u + xp * 8u) * 4ul);                   \
@@ -98,7 +122,20 @@ void main() {
     for (uint kb = 0; kb < nb; ++kb) {
         // 16 weights of row wr (elements wh*16 .. wh*16+15 of the block) and 8 activations of column xl
         if (wok) {
-            if (FMT == 1) {
+            if (FMT == 3) {
+                for (uint w = 0; w < 8u; ++w) {
+                    Ws[wl * BK + wh * 16u + 2u * w] = float16_t(bf16_lo(qw[w]));
+                    Ws[wl * BK + wh * 16u + 2u * w + 1u] = float16_t(bf16_hi(qw[w]));
+                }
+            } else if (FMT == 4 || FMT == 6) {
+                for (uint w = 0; w < 2u; ++w) {
+                    for (uint i = 0; i < 8u; ++i) Ws[wl * BK + wh * 16u + w * 8u + i] = float16_t(d * lut[(qw[w] >> (4u * i)) & 15u]);
+                }
+            } else if (FMT == 5) {
+                for (uint w = 0; w < 4u; ++w) {
+                    for (uint i = 0; i < 4u; ++i) Ws[wl * BK + wh * 16u + w * 4u + i] = float16_t(d * e4[(qw[w] >> (8u * i)) & 255u]);
+                }
+            } else if (FMT == 1) {
                 for (uint w = 0; w < 4u; ++w) {
                     const f16vec4 v = f16vec4(vec4(unpack8(int(qw[w]))) * d);
                     for (uint i = 0; i < 4u; ++i) Ws[wl * BK + wh * 16u + w * 4u + i] = v[i];
@@ -145,11 +182,12 @@ void main() {
         subgroupBarrier();
         const uint col = sn + tj * 16u + ln;
         const uint yr = yrow[col];
+        const float gs = (FMT == 4 && pc.a[9] != 0) ? F32(pc.a[9]).v[e] : 1.0;
         if (yr != NONE) {
             F32 y = F32(pc.a[3] + uint64_t(yr) * pc.u[3] * 4ul);
             for (uint i = 0; i < 8u; ++i) {
                 const uint r = row0 + sm + ti * 16u + lm + i;
-                if (r < n_out) y.v[r] = Cs[sg * 256u + ln * 16u + lm + i];
+                if (r < n_out) y.v[r] = Cs[sg * 256u + ln * 16u + lm + i] * gs;
             }
         }
         subgroupMemoryBarrierShared();

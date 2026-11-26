@@ -86,6 +86,45 @@ its final output. Each core layer of passes 1 and 2 then computes four **message
 **Output.** `mix(blocks + [cur]; output_res_query)`, then `rmsγ` with `output_norm`, `logits = W_out·h`,
 `30·tanh(logits/30)`, keeping the first 200,058.
 
+### The official checkpoint
+
+`--model` also takes the official checkpoint's directory (`thinkingmachines/Inkling-2-Mini`, revision c9d02830):
+`config.json`, `hf_quant_config.json`, `tokenizer.json` and one 19.5 GB `model-00001-of-00001.safetensors`. The
+importer, `engine/src/official.cpp`, builds what llama.cpp's converter (b12774 `conversion/inkling2.py`) would write
+from it, under the same names, shapes and keys, but leaves out the requantisation:
+
+| Tensor | Official type | As loaded |
+|---|---|---|
+| `token_embd`, `output` (`embed`, `unembed`) | BF16 | BF16, in place from the map |
+| attention projections | BF16 | BF16, in place |
+| experts of layers 0–19 (`w13_weight`, `w2_weight`) | NVFP4 | NVFP4 blocks |
+| experts of layers 20–23 | MXFP8 | MXFP8 blocks |
+| norms, clips, conv taps, router, controllers | BF16 | F32 (exact) |
+| depth queries, router bias | F32 | F32 |
+
+- **NVFP4:** E2M1 values (`0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6`), two a byte with element 2i in the low nibble. There
+  is an E4M3 scale per 16, and a global scale per expert, `w13_weight_amax[e] / w13_weight_outer_scale_denominator`.
+  So `w = e2m1 · e4m3(s) · amax[e] / den`.
+- **MXFP8:** E4M3 values with an E8M0 scale per 32, so `w = e4m3 · 2^(x − 127)`.
+- **Repacking:** both are repacked into blocks with the scale byte first (`INK_NVFP4`, `INK_MXFP8` in `gguf.h`), so
+  the CPU reference reads rows as it reads the GGUF's.
+- **w13 rows:** they are stored interleaved (gate row r at 2r, up row r at 2r + 1) and are put back as all gate rows,
+  then all up rows.
+- **Other transforms**, from the converter:
+  - `attn_queries.i` feeds layer i + 1;
+  - `static_w` is flipped along the taps and transposed;
+  - `rel_logits_proj` is transposed;
+  - each core layer's message queries are `[q[2i], kv[2i], kv[2i+1], q[2i+1]]` of the two cross-pass tables;
+  - the controllers `attn / k / v / mlp` are q / k / v / ffn.
+
+**Activation quantisation is not emulated.** `hf_quant_config.json` asks for the experts' input activations to be
+quantised too: NVFP4 per token, with the scale rule `fouroversix_mae`, and MXFP8 for the MXFP8 layers. This engine,
+like llama.cpp's conversion, keeps activations in f32 (f16 into the matrix units).
+
+`--nvfp4-as-mxfp4` instead requantises the NVFP4 experts to MXFP4 at load, as AMD's ROCm blog does for MI350, for
+comparison. It dequantises each block of 32, then applies the OCP MX shared exponent `floor(log2 amax) − 2` and
+rounds to the nearest E2M1, ties to even.
+
 ## Bytes a token
 
 From the file's tensor table, per token at decode:
@@ -99,9 +138,17 @@ From the file's tensor table, per token at decode:
 | output head (Q8_0) | 0.49 |
 | **total** | **≈ 4.0** |
 
-At this APU's ~256 GB/s peak (LPDDR5X-8000, 256-bit), that is a **~16 ms floor, ~64 tok/s**, before KV reads. KV reads
+At this APU's ~256 GB/s peak (LPDDR5X-8000, 256-bit), that is a **~16 ms floor, ~64 tok/s**, before KV reads.
+The official checkpoint reads **≈ 5.6 GB**:
+- attention 2.57 (BF16);
+- experts 1.58 (NVFP4, as IQ4_NL) and 0.26 (MXFP8);
+- controllers and router 0.29;
+- output head 0.93 (BF16).
+
+That is a **~22 ms floor, ~46 tok/s**. KV reads
 grow with context on the 8 full-attention visits (f16: 4 KB a position each) and stay capped on the 40 SWA visits.
 
 ## What is left out
 
-The vision encoder (`mmproj`), the MTP / DSpark drafter (not in this GGUF), and image input.
+The vision encoder (`mmproj`, or `model.visual.*`), the MTP / DSpark drafter (`mtp.safetensors`), image input, and
+the official recipe's activation quantisation.

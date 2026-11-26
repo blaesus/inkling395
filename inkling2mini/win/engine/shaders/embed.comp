@@ -1,6 +1,6 @@
 #version 460
-// The token's embedding row from the repacked Q8_0 table: out[i] = d[block] * q[i].
-//   a0 quants  a1 scales  a2 out  a3 step   u0 row length
+// The token's embedding row from the repacked Q8_0 table: out[i] = d[block] * q[i]; or from a BF16 table.
+//   a0 quants (or bf16 rows)  a1 scales  a2 out  a3 step   u0 row length  u1 1 = BF16
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
@@ -10,6 +10,11 @@ void main() {
     const uint n = pc.u[0];
     if (i >= n) return;
     const uint tok = Step(pc.a[3]).token;
+    if (pc.u[1] != 0u) {
+        const uint w = U32(pc.a[0] + uint64_t(tok) * n * 2ul).v[i >> 1];
+        F32(pc.a[2]).v[i] = (i & 1u) != 0u ? bf16_hi(w) : bf16_lo(w);
+        return;
+    }
     const uint w = U32(pc.a[0] + uint64_t(tok) * n).v[i >> 2];
     const int q = int(unpack8(int(w))[i & 3u]);
     const float d = float(H16(pc.a[1] + uint64_t(tok) * (n / 32u) * 2ul).v[i >> 5]);

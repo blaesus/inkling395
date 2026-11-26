@@ -1,6 +1,8 @@
 #include "model.h"
 #include "common.h"
 
+#include <filesystem>
+
 namespace ink {
 
 namespace {
@@ -26,7 +28,10 @@ W bind_opt(const Gguf & g, const std::string & name, std::initializer_list<int64
     return g.find(name) ? bind(g, name, ne, types) : W{};
 }
 
-constexpr std::initializer_list<uint32_t> kQuant = {GGML_Q8_0, GGML_IQ4_NL};
+// matrices: the GGUF's quants, or the official checkpoint's BF16 (dense) and NVFP4 / MXFP8 (experts)
+constexpr std::initializer_list<uint32_t> kQuant = {GGML_Q8_0, GGML_IQ4_NL, GGML_BF16};
+constexpr std::initializer_list<uint32_t> kExpert = {GGML_Q8_0, GGML_IQ4_NL, INK_NVFP4, INK_MXFP8, INK_MXFP4};
+constexpr std::initializer_list<uint32_t> kTable = {GGML_Q8_0, GGML_BF16};
 constexpr std::initializer_list<uint32_t> kF32   = {GGML_F32};
 
 } // namespace
@@ -44,7 +49,9 @@ std::vector<Visit> Model::schedule() {
     return v;
 }
 
-Model::Model(const std::string & path) : gguf_(std::make_unique<Gguf>(path)) {
+Model::Model(const std::string & path, bool nvfp4_as_mxfp4)
+    : gguf_(std::filesystem::is_directory(path) ? load_official(path, nvfp4_as_mxfp4) : std::make_unique<Gguf>(path)) {
+    INK_CHECK(!nvfp4_as_mxfp4 || std::filesystem::is_directory(path), "model: --nvfp4-as-mxfp4 needs the official checkpoint");
     const Gguf & g = *gguf_;
     const std::string a = "inkling2_loop.";
     INK_CHECK(g.str("general.architecture") == "inkling2_loop", "model: not an inkling2_loop file");
@@ -91,9 +98,9 @@ Model::Model(const std::string & path) : gguf_(std::make_unique<Gguf>(path)) {
     // the loop core must start and end on block boundaries, as llama.cpp checks
     static_assert(kLoopStart % kBlock == 0 && kLoopEnd % kBlock == 0);
 
-    tok_embd         = bind(g, "token_embd.weight", {kEmbd, kVocabPadded}, {GGML_Q8_0});
+    tok_embd         = bind(g, "token_embd.weight", {kEmbd, kVocabPadded}, kTable);
     tok_norm         = bind(g, "token_embd_norm.weight", {kEmbd}, kF32);
-    output           = bind(g, "output.weight", {kEmbd, kVocabPadded}, {GGML_Q8_0});
+    output           = bind(g, "output.weight", {kEmbd, kVocabPadded}, kTable);
     output_norm      = bind(g, "output_norm.weight", {kEmbd}, kF32);
     output_res_query = bind(g, "output_res_query.weight", {kEmbd}, kF32);
 
@@ -133,8 +140,8 @@ Model::Model(const std::string & path) : gguf_(std::make_unique<Gguf>(path)) {
         L.ffn_norm      = bind(g, blk(il, "ffn_norm.weight"), {kEmbd}, kF32);
         L.gate_inp      = bind(g, blk(il, "ffn_gate_inp.weight"), {kEmbd, kExperts}, kF32);
         L.exp_probs_b   = bind_opt(g, blk(il, "exp_probs_b.bias"), {kExperts}, kF32);
-        L.gate_up_exps  = bind(g, blk(il, "ffn_gate_up_exps.weight"), {kEmbd, 2 * kFf, kExperts}, kQuant);
-        L.down_exps     = bind(g, blk(il, "ffn_down_exps.weight"), {kFf, kEmbd, kExperts}, kQuant);
+        L.gate_up_exps  = bind(g, blk(il, "ffn_gate_up_exps.weight"), {kEmbd, 2 * kFf, kExperts}, kExpert);
+        L.down_exps     = bind(g, blk(il, "ffn_down_exps.weight"), {kFf, kEmbd, kExperts}, kExpert);
 
         if (il >= kLoopStart && il < kLoopEnd) {
             static const char * names[kCtrl] = {"q", "k", "v", "ffn"};

@@ -1,8 +1,11 @@
 // A GGUF v3 reader over a read-only memory map. Tensor data is used in place; nothing is copied.
+// The same object also holds the official safetensors checkpoint, imported by load_official (official.cpp) under
+// GGUF names, shapes and keys, so the model binding does not care which file it came from.
 #pragma once
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <variant>
 #include <vector>
@@ -14,6 +17,13 @@ enum GgmlType : uint32_t {
     GGML_F16    = 1,
     GGML_Q8_0   = 8,
     GGML_IQ4_NL = 20,
+    GGML_BF16   = 30,
+    // the official checkpoint's expert formats, repacked by load_official into blocks with the scale first:
+    INK_NVFP4   = 0x1000,   // 16 E2M1 values: E4M3 scale byte, 8 bytes (element 2i low nibble, 2i+1 high);
+                            // times the tensor's per-expert global scale (gscale)
+    INK_MXFP8   = 0x1001,   // 32 E4M3 values: E8M0 scale byte (2^(s-127)), 32 bytes
+    INK_MXFP4   = 0x1002,   // 32 E2M1 values: E8M0 scale byte, 16 bytes (element 2i low nibble, 2i+1 high);
+                            // only from --nvfp4-as-mxfp4, AMD's NVFP4 -> MXFP4 requantisation at load
 };
 
 const char * ggml_type_name(uint32_t t);
@@ -28,6 +38,7 @@ struct GgufTensor {
     uint64_t offset = 0;        // from the start of the file
     size_t nbytes = 0;
     const uint8_t * data = nullptr;
+    std::vector<float> gscale;  // INK_NVFP4: per-expert global scale (amax / denominator), one a ne[2]
 
     int64_t nelements() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
     size_t row_bytes() const { return ggml_row_bytes(type, ne[0]); }
@@ -40,6 +51,8 @@ using GgufValue = std::variant<uint64_t, int64_t, double, bool, std::string,
 class Gguf {
 public:
     explicit Gguf(const std::string & path);
+    // the official checkpoint directory (config.json, model-*.safetensors), imported; see official.cpp
+    friend std::unique_ptr<Gguf> load_official(const std::string & dir, bool nvfp4_as_mxfp4);
     ~Gguf();
     Gguf(const Gguf &) = delete;
     Gguf & operator=(const Gguf &) = delete;
@@ -63,6 +76,8 @@ public:
     size_t size() const { return size_; }
 
 private:
+    Gguf() = default;
+    void map(const std::string & path);
     const GgufValue & value(const std::string & key) const;
 
     std::map<std::string, GgufValue> kv_;
@@ -72,6 +87,9 @@ private:
     size_t size_ = 0;
     void * file_ = nullptr;
     void * mapping_ = nullptr;
+    std::vector<std::vector<uint8_t>> owned_;   // imported tensors that could not be used in place
 };
+
+std::unique_ptr<Gguf> load_official(const std::string & dir, bool nvfp4_as_mxfp4 = false);
 
 } // namespace ink

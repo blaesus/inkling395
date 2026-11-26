@@ -20,6 +20,10 @@ const char * ggml_type_name(uint32_t t) {
         case GGML_F16:    return "F16";
         case GGML_Q8_0:   return "Q8_0";
         case GGML_IQ4_NL: return "IQ4_NL";
+        case GGML_BF16:   return "BF16";
+        case INK_NVFP4:   return "NVFP4";
+        case INK_MXFP8:   return "MXFP8";
+        case INK_MXFP4:   return "MXFP4";
         default:          return "?";
     }
 }
@@ -30,6 +34,10 @@ size_t ggml_row_bytes(uint32_t type, int64_t ne0) {
         case GGML_F16:    return size_t(ne0) * 2;
         case GGML_Q8_0:   return ne0 % 32 ? 0 : size_t(ne0 / 32) * 34;
         case GGML_IQ4_NL: return ne0 % 32 ? 0 : size_t(ne0 / 32) * 18;
+        case GGML_BF16:   return size_t(ne0) * 2;
+        case INK_NVFP4:   return ne0 % 16 ? 0 : size_t(ne0 / 16) * 9;
+        case INK_MXFP8:   return ne0 % 32 ? 0 : size_t(ne0 / 32) * 33;
+        case INK_MXFP4:   return ne0 % 32 ? 0 : size_t(ne0 / 32) * 17;
         default:          return 0;
     }
 }
@@ -115,31 +123,7 @@ GgufValue read_value(Cursor & c, uint32_t t) {
 } // namespace
 
 Gguf::Gguf(const std::string & path) {
-#ifdef _WIN32
-    HANDLE f = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    INK_CHECK(f != INVALID_HANDLE_VALUE, "gguf: cannot open " + path);
-    LARGE_INTEGER sz;
-    GetFileSizeEx(f, &sz);
-    HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    INK_CHECK(m != nullptr, "gguf: cannot map " + path);
-    base_ = static_cast<const uint8_t *>(MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0));
-    INK_CHECK(base_ != nullptr, "gguf: cannot map view of " + path);
-    size_ = size_t(sz.QuadPart);
-    file_ = f;
-    mapping_ = m;
-#else
-    int fd = open(path.c_str(), O_RDONLY);
-    INK_CHECK(fd >= 0, "gguf: cannot open " + path);
-    struct stat st;
-    fstat(fd, &st);
-    size_ = size_t(st.st_size);
-    void * p = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
-    INK_CHECK(p != MAP_FAILED, "gguf: cannot map " + path);
-    base_ = static_cast<const uint8_t *>(p);
-    file_ = reinterpret_cast<void *>(intptr_t(fd));
-#endif
-
+    map(path);
     Cursor c{base_, base_ + size_};
     c.need(4);
     INK_CHECK(std::memcmp(c.p, "GGUF", 4) == 0, "gguf: bad magic in " + path);
@@ -176,6 +160,33 @@ Gguf::Gguf(const std::string & path) {
         t.data = base_ + t.offset;
         index_[t.name] = i;
     }
+}
+
+void Gguf::map(const std::string & path) {
+#ifdef _WIN32
+    HANDLE f = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    INK_CHECK(f != INVALID_HANDLE_VALUE, "gguf: cannot open " + path);
+    LARGE_INTEGER sz;
+    GetFileSizeEx(f, &sz);
+    HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    INK_CHECK(m != nullptr, "gguf: cannot map " + path);
+    base_ = static_cast<const uint8_t *>(MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0));
+    INK_CHECK(base_ != nullptr, "gguf: cannot map view of " + path);
+    size_ = size_t(sz.QuadPart);
+    file_ = f;
+    mapping_ = m;
+#else
+    int fd = open(path.c_str(), O_RDONLY);
+    INK_CHECK(fd >= 0, "gguf: cannot open " + path);
+    struct stat st;
+    fstat(fd, &st);
+    size_ = size_t(st.st_size);
+    void * p = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
+    INK_CHECK(p != MAP_FAILED, "gguf: cannot map " + path);
+    base_ = static_cast<const uint8_t *>(p);
+    file_ = reinterpret_cast<void *>(intptr_t(fd));
+#endif
 }
 
 Gguf::~Gguf() {
