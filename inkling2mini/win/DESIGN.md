@@ -23,7 +23,7 @@ experiments land, and the revision is recorded here.
 | Bytes a decode token | ≈ 4.0 GB ([model.md](docs/model.md#bytes-a-token)), so a ~16 ms floor (~64 tok/s) at 256 GB/s peak |
 | KV a position | f16, 4 KB per visit: 8 full-attention visits grow with context, 40 SWA visits are capped at 1,024 positions |
 | Allocation limit | 2 GiB per allocation and per buffer (`maxMemoryAllocationSize`), so weights are uploaded in 1 GiB chunks |
-| Published bar | none for this box. llama.cpp b12774 on it: CPU 10.3 tok/s decode, 71.6 tok/s prompt at 3k; its Vulkan build exits while loading this model |
+| Published bar | none for this box. llama.cpp b12774 on it: CPU 10.3 tok/s decode, 71.6 tok/s prompt at 3k; Vulkan with `GGML_VK_DISABLE_COOPMAT=1` 31.5 tok/s decode, ~355 tok/s prompt at 2k (it crashes without that switch) |
 
 ## Decisions
 
@@ -80,7 +80,9 @@ experiments land, and the revision is recorded here.
   on CPU. At 2,955 tokens the two agree on every greedy token, but their top-5 log-probabilities differ by 0.28 nats on
   average. The BF16 checkpoint through transformers would settle how much of that is llama.cpp's, but it needs
   52 GB and a torch stack that isn't installed.
-- **llama.cpp's Vulkan build exits silently while loading this model on mss1**, after "Failed to allocate pinned
-  memory". That rules it out as a GPU baseline. It is not investigated.
+- **AMD's driver (24.20.79.01) crashes building some cooperative-matrix pipelines.** It killed this engine's build
+  with vector shared arrays (E13), and it kills llama.cpp's f32/f16/q8_0 `mul_mm` (E18), which is why llama.cpp's
+  Vulkan build runs here only with `GGML_VK_DISABLE_COOPMAT=1`. Keep `gemm_cm` on scalar shared arrays, and retest
+  both after a driver update.
 - **Shared memory with WSL.** The WSL VM may take up to 96 GB of the 128. With it full, Windows keeps about 30 GiB,
   enough for the 17.6 GB of weights but not much more.
