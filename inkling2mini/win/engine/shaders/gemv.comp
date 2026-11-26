@@ -1,0 +1,73 @@
+#version 460
+// y[z][row] (+)= W_e[row] . x[z], one 64-lane group per row, four rows a workgroup.
+// FMT 0: f32 rows. FMT 1: Q8_0, repacked as int8 quants (row-major, 32 a block) then f16 scales.
+// FMT 2: IQ4_NL, repacked as 16 nibble bytes a block (low nibble element i, high i + 16) then f16 scales.
+//   a0 quants (or f32 rows)  a1 scales  a2 x  a3 y  a4 expert ids (uint per z, 0 = none)
+//   a5 quant bytes per expert  a6 scale bytes per expert
+//   u0 n_in  u1 n_out  u2 x stride per z (floats)  u3 y stride per z (floats)  u4 accumulate into y
+#include "common.glsl"
+
+layout(constant_id = 0) const uint FMT = 1;
+layout(local_size_x = 256) in;
+
+shared float part[64];
+shared float lut[16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint rloc = tid >> 6;
+    const uint lane = tid & 63u;
+    const uint row = gl_WorkGroupID.x * 4u + rloc;
+    const uint z = gl_WorkGroupID.y;
+    const uint n_in = pc.u[0];
+    const uint n_out = pc.u[1];
+
+    if (FMT == 2 && tid < 16) {
+        const float kv[16] = float[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+        lut[tid] = kv[tid];
+    }
+    barrier();
+
+    const uint e = pc.a[4] != 0 ? U32(pc.a[4]).v[z] : 0u;
+    V4 x = V4(pc.a[2] + uint64_t(z) * pc.u[2] * 4ul);
+    float acc = 0.0;
+    if (row < n_out) {
+        if (FMT == 0) {
+            const uint nv = n_in / 4u;
+            V4 w = V4(pc.a[0] + uint64_t(e) * pc.a[5] + uint64_t(row) * nv * 16ul);
+            for (uint i = lane; i < nv; i += 64u) acc += dot(w.v[i], x.v[i]);
+        } else if (FMT == 1) {
+            const uint nw = n_in / 4u;
+            U32 q = U32(pc.a[0] + uint64_t(e) * pc.a[5] + uint64_t(row) * nw * 4ul);
+            H16 s = H16(pc.a[1] + uint64_t(e) * pc.a[6] + uint64_t(row) * (n_in / 32u) * 2ul);
+            for (uint i = lane; i < nw; i += 64u) {
+                const vec4 wv = vec4(unpack8(int(q.v[i])));
+                acc += float(s.v[i >> 3]) * dot(wv, x.v[i]);
+            }
+        } else {
+            const uint nw = n_in / 8u;
+            U32 q = U32(pc.a[0] + uint64_t(e) * pc.a[5] + uint64_t(row) * nw * 4ul);
+            H16 s = H16(pc.a[1] + uint64_t(e) * pc.a[6] + uint64_t(row) * (n_in / 32u) * 2ul);
+            for (uint i = lane; i < nw; i += 64u) {
+                const uint w = q.v[i];
+                const uint b = i >> 2;
+                const uint j = i & 3u;
+                const vec4 lo = vec4(lut[w & 15u], lut[(w >> 8) & 15u], lut[(w >> 16) & 15u], lut[(w >> 24) & 15u]);
+                const vec4 hi = vec4(lut[(w >> 4) & 15u], lut[(w >> 12) & 15u], lut[(w >> 20) & 15u], lut[w >> 28]);
+                acc += float(s.v[b]) * (dot(lo, x.v[8u * b + j]) + dot(hi, x.v[8u * b + 4u + j]));
+            }
+        }
+    }
+    const float sg = subgroupAdd(acc);
+    if (subgroupElect()) part[gl_SubgroupID] = sg;
+    barrier();
+    if (lane == 0 && row < n_out) {
+        const uint per = 64u / gl_SubgroupSize;
+        const uint first = rloc * per;
+        float t = 0.0;
+        for (uint k = 0; k < per; ++k) t += part[first + k];
+        F32 y = F32(pc.a[3] + uint64_t(z) * pc.u[3] * 4ul);
+        if (pc.u[4] != 0) t += y.v[row];
+        y.v[row] = t;
+    }
+}

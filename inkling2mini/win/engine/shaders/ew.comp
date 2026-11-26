@@ -1,0 +1,47 @@
+#version 460
+// Elementwise ops, one thread an element. u0 op, u1 element count.
+//   0 ADD       a2 = a0 + a1
+//   1 MULSIG    a2 = a0 * sigmoid(a1)
+//   2 SITU      a1[s][k] = beta tanh(g/beta) sigmoid(g) * lb tanh(u/lb), g = a0[s][k], u = a0[s][k + ff];
+//               u2 ff, f0 beta, f1 lb; element count = slots * ff
+//   3 MOESUM    a2[i] = sum_s a1[s] * a0[s][i], u2 slots, u3 row length
+//   4 CTRL      a4 = (a0 - tanh(a3) a0) + tanh(a2) a1        (cur, msg, gain, forget)
+//   5 SOFTCAP   a0 = f0 tanh(a0 / f0)
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.u[1]) return;
+    const uint op = pc.u[0];
+    if (op == 0) {
+        F32(pc.a[2]).v[i] = F32(pc.a[0]).v[i] + F32(pc.a[1]).v[i];
+    } else if (op == 1) {
+        F32(pc.a[2]).v[i] = F32(pc.a[0]).v[i] * sigm(F32(pc.a[1]).v[i]);
+    } else if (op == 2) {
+        const uint ff = pc.u[2];
+        const uint s = i / ff, k = i % ff;
+        F32 gu = F32(pc.a[0]);
+        const float g = gu.v[s * 2u * ff + k];
+        const float u = gu.v[s * 2u * ff + ff + k];
+        const float beta = pc.f[0], lb = pc.f[1];
+        F32(pc.a[1]).v[i] = beta * tanh_s(g / beta) * sigm(g) * (lb * tanh_s(u / lb));
+    } else if (op == 3) {
+        const uint n = pc.u[3];
+        F32 ey = F32(pc.a[0]);
+        F32 w = F32(pc.a[1]);
+        float acc = 0.0;
+        for (uint s = 0; s < pc.u[2]; ++s) acc += ey.v[s * n + i] * w.v[s];
+        F32(pc.a[2]).v[i] = acc;
+    } else if (op == 4) {
+        const float cur = F32(pc.a[0]).v[i];
+        const float msg = F32(pc.a[1]).v[i];
+        const float g = tanh_s(F32(pc.a[2]).v[i]);
+        const float f = tanh_s(F32(pc.a[3]).v[i]);
+        F32(pc.a[4]).v[i] = (cur - f * cur) + g * msg;
+    } else if (op == 5) {
+        F32 x = F32(pc.a[0]);
+        x.v[i] = pc.f[0] * tanh_s(x.v[i] / pc.f[0]);
+    }
+}

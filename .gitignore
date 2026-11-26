@@ -1,0 +1,12 @@
+# repo-wide; each configuration keeps its own .gitignore beside its files
+.claude/
+build/
+build-*/
+__pycache__/
+*.o
+*.spv
+*.exe
+.clangd
+# never commit secrets
+*.key
+.env

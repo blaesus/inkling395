@@ -1,0 +1,13 @@
+# Notices for third-party material in inkling395
+
+The project's own code is under the MIT licence (the root LICENSE).
+
+- No third-party code is vendored. llama.cpp (MIT, https://github.com/ggml-org/llama.cpp) was read as the
+  specification of Inkling 2 Mini's math (docs/model.md says which files, at release b12774) and is run, from its own
+  release binaries, as the outside reference; none of its code is copied here.
+- The IQ4_NL value table in engine/src/quant.h and engine/shaders/gemv.comp is the format's definition, as ggml
+  defines it, needed to read the weights.
+- Not vendored, fetched or installed separately: the Vulkan SDK (LunarG), the model weights (Thinking Machines'
+  Inkling 2 Mini, Apache-2.0, as converted by ggml-org).
+
+No model weights are included.

@@ -1,0 +1,54 @@
+#version 460
+// Attention over depth, a workgroup a query: out_z = sum_s softmax_s(n_s . q_z / sqrt(n)) n_s, n_s = rms_norm(state_s).
+//   a0..a7 states  a8 queries [nq][n]  a9 out [nq][n]   u0 state count (<= 8)  u1 length
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+shared float red[64];
+shared float sscale[8];
+shared float prob[8];
+
+float reduce_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float m = 0.0;
+    for (uint k = 0; k < gl_NumSubgroups; ++k) m += red[k];
+    barrier();
+    return m;
+}
+
+void main() {
+    const uint z = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ns = pc.u[0];
+    const uint n = pc.u[1];
+    F32 q = F32(pc.a[8] + uint64_t(z) * n * 4ul);
+    for (uint s = 0; s < ns; ++s) {
+        F32 x = F32(pc.a[s]);
+        float ss = 0.0, dq = 0.0;
+        for (uint i = tid; i < n; i += 256u) { const float v = x.v[i]; ss += v * v; dq += v * q.v[i]; }
+        ss = reduce_sum(ss);
+        dq = reduce_sum(dq);
+        if (tid == 0) {
+            const float k = 1.0 / sqrt(ss / float(n) + 1e-6);
+            sscale[s] = k;
+            prob[s] = dq * k / sqrt(float(n));
+        }
+    }
+    barrier();
+    if (tid == 0) {
+        float m = prob[0];
+        for (uint s = 1; s < ns; ++s) m = max(m, prob[s]);
+        float t = 0.0;
+        for (uint s = 0; s < ns; ++s) { prob[s] = exp(prob[s] - m); t += prob[s]; }
+        for (uint s = 0; s < ns; ++s) prob[s] = prob[s] / t * sscale[s];
+    }
+    barrier();
+    F32 dst = F32(pc.a[9] + uint64_t(z) * n * 4ul);
+    for (uint i = tid; i < n; i += 256u) {
+        float acc = 0.0;
+        for (uint s = 0; s < ns; ++s) acc += prob[s] * F32(pc.a[s]).v[i];
+        dst.v[i] = acc;
+    }
+}

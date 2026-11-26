@@ -1,0 +1,32 @@
+#version 460
+// Causal short convolution with a residual, a thread a channel, over [hist(3), cur]; the history shifts in place.
+// Dynamic taps (full-attention K and V): dyn[head * 4 + lag] times the input lag steps back (lag 0 = cur).
+//   a0 cur  a1 weights [c][4]  a2 history [c][3]  a3 out  a4 dyn (0 = none)
+//   u0 channels  u1 channels per dynamic head  f0 output scale 1/sqrt(taps + 1)
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.u[0]) return;
+    F32 hist = F32(pc.a[2]);
+    F32 w = F32(pc.a[1]);
+    const float cur = F32(pc.a[0]).v[c];
+    float win[4];
+    win[0] = hist.v[c * 3u];
+    win[1] = hist.v[c * 3u + 1u];
+    win[2] = hist.v[c * 3u + 2u];
+    win[3] = cur;
+    float s = 0.0;
+    for (uint k = 0; k < 4u; ++k) s += win[k] * w.v[c * 4u + k];
+    if (pc.a[4] != 0) {
+        F32 dyn = F32(pc.a[4]);
+        const uint h = c / pc.u[1];
+        for (uint lag = 0; lag < 4u; ++lag) s += win[3u - lag] * dyn.v[h * 4u + lag];
+    }
+    F32(pc.a[3]).v[c] = (cur + s) * pc.f[0];
+    hist.v[c * 3u] = win[1];
+    hist.v[c * 3u + 1u] = win[2];
+    hist.v[c * 3u + 2u] = win[3];
+}

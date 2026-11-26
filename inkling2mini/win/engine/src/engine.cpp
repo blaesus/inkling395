@@ -1,0 +1,797 @@
+// The GPU engine. One Vulkan compute queue, no descriptor sets: every kernel gets device addresses in its push
+// constants. The whole forward pass for one token is recorded once into a command buffer; what changes per
+// token (the token, its position, the log-position scale) is read by the kernels from a small step buffer, so
+// a step is: write the step buffer, submit, wait, read the logits.
+//
+// Memory on this APU: heap 0 is 62.6 GiB of system memory (host-visible), heap 1 a 2 GiB carve-out, both the
+// same LPDDR5X. Weights and KV live in heap 0; activations in heap 1's host-visible type, so --check can read
+// them. No single allocation may exceed 2 GiB (the driver's limit), so weights go in 1 GiB chunks.
+#include "engine.h"
+#include "quant.h"
+
+#include <vulkan/vulkan.h>
+
+#include <cmath>
+#include <fstream>
+#include <map>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+namespace ink {
+
+namespace {
+
+#define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) fail(std::string("vulkan: ") + #x + " = " + std::to_string(int(r_))); } while (0)
+
+struct Push {
+    uint64_t a[12] = {};
+    uint32_t u[8] = {};
+    float f[8] = {};
+};
+static_assert(sizeof(Push) == 160);
+
+std::string exe_dir() {
+#ifdef _WIN32
+    char buf[MAX_PATH];
+    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    std::string p(buf, n);
+    return p.substr(0, p.find_last_of("\\/"));
+#else
+    return ".";
+#endif
+}
+
+std::vector<uint32_t> read_spv(const std::string & path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    INK_CHECK(f.good(), "engine: cannot read shader " + path);
+    const size_t n = size_t(f.tellg());
+    std::vector<uint32_t> code(n / 4);
+    f.seekg(0);
+    f.read(reinterpret_cast<char *>(code.data()), std::streamsize(n));
+    return code;
+}
+
+// a weight on the GPU: quants (or f32 rows) and, for quantised types, the f16 scales
+struct GTensor {
+    uint32_t type = 0;
+    uint64_t q = 0, s = 0;
+    uint64_t q_expert = 0, s_expert = 0;   // bytes per expert (3D tensors)
+};
+
+} // namespace
+
+struct Engine::Impl {
+    const Model & m;
+    int max_ctx;
+
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t qfam = 0;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    std::map<std::string, VkPipeline> pipes;
+    std::vector<VkShaderModule> modules;
+    VkPhysicalDeviceMemoryProperties memprops{};
+
+    struct Block {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        uint8_t * map = nullptr;
+        uint64_t addr = 0;
+        size_t size = 0, used = 0;
+    };
+    std::vector<Block> blocks;   // every allocation, freed at the end
+
+    // arenas
+    int arena_weights = -1, arena_act = -1, arena_kv = -1, arena_out = -1;
+    struct Arena { uint32_t type; size_t chunk; std::vector<int> blocks; };
+    std::vector<Arena> arenas;
+
+    // model on the GPU
+    GTensor tok_embd, tok_norm, output, output_norm, output_res_query;
+    struct GLayer {
+        GTensor wq, wk, wv, wo, wgate, wrel, wsink, q_clip, rel_clip, rel_bias, k_conv, v_conv, attn_post_conv,
+            ffn_post_conv, attn_norm, q_inp_norm, k_inp_norm, v_inp_norm, k_conv_proj, v_conv_proj, attn_res_query,
+            ffn_res_query, ffn_norm, gate_inp, exp_probs_b, gate_up_exps, down_exps, msg_query;
+        std::array<GTensor, kCtrl> ctrl_down, ctrl_gain, ctrl_forget;
+    };
+    std::array<GLayer, kLayers> L;
+
+    // state
+    uint64_t step_addr = 0;
+    uint8_t * step_map = nullptr;
+    uint64_t conv_addr = 0;           // [visit slot][kConvChannels][3]
+    size_t conv_bytes = 0;
+    std::array<uint64_t, kVisits> kc{}, vc{};
+    uint64_t scratch = 0;             // attention scores [24][max_ctx]
+    uint64_t logits_addr = 0;
+    const float * logits_map = nullptr;
+    int pos = 0;
+
+    struct TraceEntry { std::string name; int visit; uint64_t addr; int n; bool is_uint; };
+    std::vector<TraceEntry> traces;
+    std::map<uint64_t, uint8_t *> act_host;   // act block addr -> host pointer
+
+    Impl(const Model & model, int ctx) : m(model), max_ctx(ctx) {}
+
+    // ---------------------------------------------------------------- Vulkan setup
+
+    void init_device() {
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+        app.pApplicationName = "inkling395";
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+        ici.pApplicationInfo = &app;
+        VK(vkCreateInstance(&ici, nullptr, &instance));
+        uint32_t n = 0;
+        vkEnumeratePhysicalDevices(instance, &n, nullptr);
+        INK_CHECK(n > 0, "engine: no Vulkan device");
+        std::vector<VkPhysicalDevice> devs(n);
+        vkEnumeratePhysicalDevices(instance, &n, devs.data());
+        phys = devs[0];
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(phys, &props);
+        std::fprintf(stderr, "engine: %s\n", props.deviceName);
+        vkGetPhysicalDeviceMemoryProperties(phys, &memprops);
+
+        uint32_t nq = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
+        std::vector<VkQueueFamilyProperties> qf(nq);
+        vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf.data());
+        qfam = UINT32_MAX;
+        for (uint32_t i = 0; i < nq; ++i) if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qfam = i; break; }
+        INK_CHECK(qfam != UINT32_MAX, "engine: no compute queue");
+
+        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        f13.synchronization2 = VK_TRUE;
+        f13.maintenance4 = VK_TRUE;
+        VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        f12.pNext = &f13;
+        f12.bufferDeviceAddress = VK_TRUE;
+        f12.shaderInt8 = VK_TRUE;
+        f12.shaderFloat16 = VK_TRUE;
+        f12.storageBuffer8BitAccess = VK_TRUE;
+        f12.scalarBlockLayout = VK_TRUE;
+        f12.vulkanMemoryModel = VK_TRUE;
+        VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        f11.pNext = &f12;
+        f11.storageBuffer16BitAccess = VK_TRUE;
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &f11;
+        f2.features.shaderInt64 = VK_TRUE;
+        f2.features.shaderInt16 = VK_TRUE;
+
+        const float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qci.queueFamilyIndex = qfam;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        dci.pNext = &f2;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        VK(vkCreateDevice(phys, &dci, nullptr, &dev));
+        vkGetDeviceQueue(dev, qfam, 0, &queue);
+
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.queueFamilyIndex = qfam;
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        VK(vkCreateCommandPool(dev, &pci, nullptr, &pool));
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        VK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VK(vkCreateFence(dev, &fci, nullptr, &fence));
+
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        VK(vkCreatePipelineLayout(dev, &plci, nullptr, &layout));
+    }
+
+    void make_pipe(const std::string & name, const std::string & file, int fmt = -1) {
+        const std::vector<uint32_t> code = read_spv(exe_dir() + "/shaders/" + file + ".spv");
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = code.size() * 4;
+        smci.pCode = code.data();
+        VkShaderModule mod;
+        VK(vkCreateShaderModule(dev, &smci, nullptr, &mod));
+        modules.push_back(mod);
+        VkSpecializationMapEntry me{0, 0, 4};
+        const uint32_t spec = uint32_t(fmt);
+        VkSpecializationInfo si{1, &me, 4, &spec};
+        VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module = mod;
+        cpci.stage.pName = "main";
+        cpci.stage.pSpecializationInfo = fmt >= 0 ? &si : nullptr;
+        cpci.layout = layout;
+        VkPipeline p;
+        VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p));
+        pipes[name] = p;
+    }
+
+    void init_pipes() {
+        make_pipe("gemv_f32", "gemv", 0);
+        make_pipe("gemv_q8_0", "gemv", 1);
+        make_pipe("gemv_iq4_nl", "gemv", 2);
+        for (const char * n : {"ew", "rmsnorm", "headnorm", "conv", "kvstore", "attn", "mix", "topk", "embed"}) make_pipe(n, n);
+    }
+
+    // ---------------------------------------------------------------- memory
+
+    uint32_t find_type(VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid, int heap = -1) {
+        for (uint32_t i = 0; i < memprops.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags f = memprops.memoryTypes[i].propertyFlags;
+            if ((f & want) == want && (f & avoid) == 0 && (heap < 0 || int(memprops.memoryTypes[i].heapIndex) == heap)) return i;
+        }
+        fail("engine: no memory type with the wanted properties");
+    }
+
+    int new_block(uint32_t type, size_t size) {
+        Block b;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = size;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        VK(vkCreateBuffer(dev, &bci, nullptr, &b.buf));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(dev, b.buf, &req);
+        INK_CHECK(req.memoryTypeBits & (1u << type), "engine: buffer cannot use the chosen memory type");
+        VkMemoryAllocateFlagsInfo fi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+        fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.pNext = &fi;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        VK(vkAllocateMemory(dev, &mai, nullptr, &b.mem));
+        VK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
+        void * p = nullptr;
+        if (memprops.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+            VK(vkMapMemory(dev, b.mem, 0, VK_WHOLE_SIZE, 0, &p));
+        }
+        b.map = static_cast<uint8_t *>(p);
+        VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        ai.buffer = b.buf;
+        b.addr = vkGetBufferDeviceAddress(dev, &ai);
+        b.size = size;
+        blocks.push_back(b);
+        return int(blocks.size() - 1);
+    }
+
+    int new_arena(uint32_t type, size_t chunk) {
+        arenas.push_back({type, chunk, {}});
+        return int(arenas.size() - 1);
+    }
+
+    // bump-allocate from an arena; returns the device address and (if mapped) the host pointer
+    uint64_t alloc(int arena, size_t size, uint8_t ** host = nullptr, size_t align = 256) {
+        Arena & a = arenas[arena];
+        size = (size + align - 1) / align * align;
+        INK_CHECK(size <= a.chunk, "engine: allocation larger than its arena's chunk");
+        if (a.blocks.empty() || blocks[a.blocks.back()].used + size > blocks[a.blocks.back()].size) {
+            a.blocks.push_back(new_block(a.type, a.chunk));
+        }
+        Block & b = blocks[a.blocks.back()];
+        const uint64_t addr = b.addr + b.used;
+        if (host) *host = b.map ? b.map + b.used : nullptr;
+        b.used += size;
+        return addr;
+    }
+
+    // an activation of n floats, zeroed, readable from the host
+    uint64_t act(int n) {
+        uint8_t * host = nullptr;
+        const uint64_t a = alloc(arena_act, size_t(n) * 4, &host);
+        std::memset(host, 0, size_t(n) * 4);
+        act_host[a] = host;
+        return a;
+    }
+
+    // ---------------------------------------------------------------- weights
+
+    // copy a tensor to the GPU; quantised tensors are split into contiguous quants and f16 scales
+    GTensor upload(const W & w, ThreadPool & tp) {
+        GTensor g;
+        if (!w) return g;
+        const GgufTensor & t = *w.t;
+        g.type = t.type;
+        const int64_t rows = t.ne[1] * t.ne[2] * t.ne[3];
+        const int64_t per_expert = t.ne[1];
+        if (t.type == GGML_F32) {
+            uint8_t * host;
+            g.q = alloc(arena_weights, t.nbytes, &host);
+            std::memcpy(host, t.data, t.nbytes);
+            g.q_expert = size_t(per_expert) * t.ne[0] * 4;
+            return g;
+        }
+        const int64_t nb = t.ne[0] / 32;
+        const size_t qblock = t.type == GGML_Q8_0 ? 32 : 16;
+        const size_t src_block = t.type == GGML_Q8_0 ? 34 : 18;
+        const size_t qbytes = size_t(rows * nb) * qblock;
+        const size_t sbytes = size_t(rows * nb) * 2;
+        uint8_t * qh;
+        uint8_t * sh;
+        g.q = alloc(arena_weights, qbytes, &qh);
+        g.s = alloc(arena_weights, sbytes, &sh);
+        g.q_expert = size_t(per_expert * nb) * qblock;
+        g.s_expert = size_t(per_expert * nb) * 2;
+        const uint8_t * src = t.data;
+        tp.parallel_for(rows, [&](int64_t r) {
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t * blk = src + size_t(r * nb + b) * src_block;
+                std::memcpy(qh + size_t(r * nb + b) * qblock, blk + 2, qblock);
+                std::memcpy(sh + size_t(r * nb + b) * 2, blk, 2);
+            }
+        }, 64);
+        return g;
+    }
+
+    void init_weights() {
+        ThreadPool tp;
+        const double t0 = now_s();
+        auto up = [&](const W & w) { return upload(w, tp); };
+        tok_embd = up(m.tok_embd);
+        tok_norm = up(m.tok_norm);
+        output = up(m.output);
+        output_norm = up(m.output_norm);
+        output_res_query = up(m.output_res_query);
+        for (int il = 0; il < kLayers; ++il) {
+            const Layer & s = m.layers[il];
+            GLayer & d = L[il];
+            d.wq = up(s.wq); d.wk = up(s.wk); d.wv = up(s.wv); d.wo = up(s.wo); d.wgate = up(s.wgate);
+            d.wrel = up(s.wrel); d.wsink = up(s.wsink); d.q_clip = up(s.q_clip); d.rel_clip = up(s.rel_clip);
+            d.rel_bias = up(s.rel_bias); d.k_conv = up(s.k_conv); d.v_conv = up(s.v_conv);
+            d.attn_post_conv = up(s.attn_post_conv); d.ffn_post_conv = up(s.ffn_post_conv);
+            d.attn_norm = up(s.attn_norm); d.q_inp_norm = up(s.q_inp_norm); d.k_inp_norm = up(s.k_inp_norm);
+            d.v_inp_norm = up(s.v_inp_norm); d.k_conv_proj = up(s.k_conv_proj); d.v_conv_proj = up(s.v_conv_proj);
+            d.attn_res_query = up(s.attn_res_query); d.ffn_res_query = up(s.ffn_res_query);
+            d.ffn_norm = up(s.ffn_norm); d.gate_inp = up(s.gate_inp); d.exp_probs_b = up(s.exp_probs_b);
+            d.gate_up_exps = up(s.gate_up_exps); d.down_exps = up(s.down_exps); d.msg_query = up(s.msg_query);
+            for (int c = 0; c < kCtrl; ++c) {
+                d.ctrl_down[c] = up(s.ctrl_down[c]);
+                d.ctrl_gain[c] = up(s.ctrl_gain[c]);
+                d.ctrl_forget[c] = up(s.ctrl_forget[c]);
+            }
+        }
+        size_t total = 0;
+        for (int b : arenas[arena_weights].blocks) total += blocks[b].used;
+        std::fprintf(stderr, "engine: weights %.2f GB on the GPU in %.1f s\n", total / 1e9, now_s() - t0);
+    }
+
+    void init_state() {
+        uint8_t * host;
+        step_addr = alloc(arena_act, 256, &host);
+        step_map = host;
+        conv_bytes = size_t(kVisits) * kConvChannels * (kConv - 1) * 4;
+        conv_addr = alloc(arena_act, conv_bytes, &host);
+        std::memset(host, 0, conv_bytes);
+        for (const Visit & v : Model::schedule()) {
+            const size_t rows = m.layers[v.layer].swa ? kWindow : size_t(max_ctx);
+            kc[v.slot] = alloc(arena_kv, rows * kKvDim * 2);
+            vc[v.slot] = alloc(arena_kv, rows * kKvDim * 2);
+        }
+        scratch = alloc(arena_kv, size_t(kHeads) * max_ctx * 4);
+        uint8_t * lh;
+        logits_addr = alloc(arena_out, size_t(kVocab) * 4, &lh);
+        logits_map = reinterpret_cast<const float *>(lh);
+    }
+
+    // ---------------------------------------------------------------- recording
+
+    void barrier() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             1, &mb, 0, nullptr, 0, nullptr);
+    }
+
+    void dispatch(const char * pipe, const Push & p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.at(pipe));
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &p);
+        vkCmdDispatch(cmd, gx, gy, gz);
+    }
+
+    void trace(const char * name, int visit, uint64_t addr, int n, bool is_uint = false) {
+        traces.push_back({name, visit, addr, n, is_uint});
+    }
+
+    // y[z] = W[e_z] . x[z]
+    void gemv(const GTensor & w, uint64_t x, uint64_t y, int n_in, int n_out, int nz = 1, uint64_t ids = 0,
+              int x_stride = 0, int y_stride = 0, bool accumulate = false) {
+        Push p;
+        p.a[0] = w.q; p.a[1] = w.s; p.a[2] = x; p.a[3] = y; p.a[4] = ids;
+        p.a[5] = w.q_expert; p.a[6] = w.s_expert;
+        p.u[0] = uint32_t(n_in); p.u[1] = uint32_t(n_out); p.u[2] = uint32_t(x_stride); p.u[3] = uint32_t(y_stride);
+        p.u[4] = accumulate ? 1 : 0;
+        const char * pipe = w.type == GGML_F32 ? "gemv_f32" : w.type == GGML_Q8_0 ? "gemv_q8_0" : "gemv_iq4_nl";
+        dispatch(pipe, p, uint32_t((n_out + 3) / 4), uint32_t(nz));
+    }
+
+    void ew(uint32_t op, uint32_t n, std::initializer_list<uint64_t> addrs, std::initializer_list<uint32_t> us = {},
+            std::initializer_list<float> fs = {}) {
+        Push p;
+        int i = 0;
+        for (uint64_t a : addrs) p.a[i++] = a;
+        p.u[0] = op; p.u[1] = n;
+        i = 2;
+        for (uint32_t u : us) p.u[i++] = u;
+        i = 0;
+        for (float f : fs) p.f[i++] = f;
+        dispatch("ew", p, (n + 255) / 256);
+    }
+
+    // up to four rms norms: y_i = norm(x_i) * gamma_i
+    void rmsnorm(const std::vector<std::array<uint64_t, 3>> & xyg, int n, float eps) {
+        Push p;
+        for (size_t z = 0; z < xyg.size(); ++z) {
+            p.a[z] = xyg[z][0]; p.a[4 + z] = xyg[z][1]; p.a[8 + z] = xyg[z][2];
+        }
+        p.u[0] = uint32_t(n);
+        p.f[0] = eps;
+        dispatch("rmsnorm", p, uint32_t(xyg.size()));
+    }
+
+    void headnorm(uint64_t x, uint64_t scale, int heads, int dim, int mode, bool tau, float t) {
+        Push p;
+        p.a[0] = x; p.a[1] = scale; p.a[2] = step_addr;
+        p.u[0] = uint32_t(dim); p.u[1] = uint32_t(mode); p.u[2] = tau ? 1 : 0;
+        p.f[0] = t;
+        dispatch("headnorm", p, uint32_t(heads));
+    }
+
+    void conv(uint64_t cur, const GTensor & w, int slot, int offset, uint64_t out, int n, uint64_t dyn, int per_head) {
+        Push p;
+        p.a[0] = cur; p.a[1] = w.q;
+        p.a[2] = conv_addr + (size_t(slot) * kConvChannels + offset) * (kConv - 1) * 4;
+        p.a[3] = out; p.a[4] = dyn;
+        p.u[0] = uint32_t(n); p.u[1] = uint32_t(per_head);
+        p.f[0] = 1.0f / std::sqrt(float((dyn ? 2 : 1) * kConv + 1));
+        dispatch("conv", p, uint32_t((n + 255) / 256));
+    }
+
+    uint64_t mix(const std::vector<uint64_t> & states, const GTensor & q, int nq) {
+        INK_CHECK(states.size() <= 8, "engine: more than 8 states in a depth mix");
+        const uint64_t out = act(nq * kEmbd);
+        Push p;
+        for (size_t s = 0; s < states.size(); ++s) p.a[s] = states[s];
+        p.a[8] = q.q; p.a[9] = out;
+        p.u[0] = uint32_t(states.size()); p.u[1] = kEmbd;
+        dispatch("mix", p, uint32_t(nq));
+        return out;
+    }
+
+    // loop controllers, batched: out_i = (1 - tanh f) cur_i + tanh g * msg_i
+    std::vector<uint64_t> control(const std::vector<uint64_t> & cur, const std::vector<uint64_t> & msg,
+                                  const GLayer & G, const std::vector<int> & cs) {
+        const size_t n = cur.size();
+        std::vector<uint64_t> gate(n), low(n), gain(n), forget(n), out(n);
+        std::vector<std::array<uint64_t, 3>> norms;
+        for (size_t i = 0; i < n; ++i) {
+            gate[i] = act(2 * kEmbd);
+            norms.push_back({cur[i], gate[i], 0});
+            norms.push_back({msg[i], gate[i] + kEmbd * 4, 0});
+        }
+        for (size_t i = 0; i < norms.size(); i += 4) {
+            rmsnorm(std::vector<std::array<uint64_t, 3>>(norms.begin() + i, norms.begin() + std::min(norms.size(), i + 4)), kEmbd, 1e-6f);
+        }
+        barrier();
+        for (size_t i = 0; i < n; ++i) { low[i] = act(kGateRank); gemv(G.ctrl_down[cs[i]], gate[i], low[i], 2 * kEmbd, kGateRank); }
+        barrier();
+        for (size_t i = 0; i < n; ++i) {
+            gain[i] = act(kEmbd);
+            forget[i] = act(kEmbd);
+            gemv(G.ctrl_gain[cs[i]], low[i], gain[i], kGateRank, kEmbd);
+            gemv(G.ctrl_forget[cs[i]], low[i], forget[i], kGateRank, kEmbd);
+        }
+        barrier();
+        for (size_t i = 0; i < n; ++i) { out[i] = act(kEmbd); ew(4, kEmbd, {cur[i], msg[i], gain[i], forget[i], out[i]}); }
+        barrier();
+        return out;
+    }
+
+    uint64_t record_layer(const Visit & vis, int vi, uint64_t cur, std::vector<uint64_t> & blks, uint64_t msgs) {
+        const Layer & S = m.layers[vis.layer];
+        const GLayer & G = L[vis.layer];
+        const bool swa = S.swa;
+        const int slot = vis.slot;
+        const HParams & hp = m.hp;
+
+        uint64_t in[3] = {cur, cur, cur};
+        if (S.attn_res_query) {
+            std::vector<uint64_t> st = blks;
+            st.push_back(cur);
+            const int nq = swa ? 1 : 3;
+            const uint64_t mixed = mix(st, G.attn_res_query, nq);
+            barrier();
+            for (int j = 0; j < 3; ++j) in[j] = mixed + uint64_t(swa ? 0 : j) * kEmbd * 4;
+        }
+        if (msgs) {
+            std::vector<uint64_t> o = control({in[0], in[1], in[2]},
+                                              {msgs, msgs + kEmbd * 4, msgs + 2 * kEmbd * 4}, G, {0, 1, 2});
+            for (int j = 0; j < 3; ++j) in[j] = o[j];
+        }
+        uint64_t n0 = act(kEmbd), n1, n2;
+        if (swa && msgs) {
+            n1 = act(kEmbd); n2 = act(kEmbd);
+            rmsnorm({{in[0], n0, G.attn_norm.q}, {in[1], n1, G.attn_norm.q}, {in[2], n2, G.attn_norm.q}}, kEmbd, hp.rms_eps);
+        } else if (swa) {
+            rmsnorm({{in[0], n0, G.attn_norm.q}}, kEmbd, hp.rms_eps);
+            n1 = n2 = n0;
+        } else {
+            n1 = act(kEmbd); n2 = act(kEmbd);
+            rmsnorm({{in[0], n0, G.q_inp_norm.q}, {in[1], n1, G.k_inp_norm.q}, {in[2], n2, G.v_inp_norm.q}}, kEmbd, hp.rms_eps);
+        }
+        barrier();
+        trace("attn_in_q", vi, n0, kEmbd);
+
+        const uint64_t q = act(kQDim), kraw = act(kKvDim), vraw = act(kKvDim), r = act(kRel * kHeads),
+                       sinks = act(kHeads), gate = act(kQDim);
+        uint64_t dk = 0, dv = 0;
+        gemv(G.wq, n0, q, kEmbd, kQDim);
+        gemv(G.wk, n1, kraw, kEmbd, kKvDim);
+        gemv(G.wv, n2, vraw, kEmbd, kKvDim);
+        gemv(G.wrel, n0, r, kEmbd, kRel * kHeads);
+        gemv(G.wsink, n0, sinks, kEmbd, kHeads);
+        gemv(G.wgate, n0, gate, kEmbd, kQDim);
+        if (!swa) {
+            dk = act(kConv * kHeadsKv);
+            dv = act(kConv * kHeadsKv);
+            gemv(G.k_conv_proj, n1, dk, kEmbd, kConv * kHeadsKv);
+            gemv(G.v_conv_proj, n2, dv, kEmbd, kConv * kHeadsKv);
+        }
+        barrier();
+        const uint64_t k = act(kKvDim), v = act(kKvDim);
+        conv(kraw, G.k_conv, slot, kConvOffK, k, kKvDim, dk, kHeadDim);
+        conv(vraw, G.v_conv, slot, kConvOffV, v, kKvDim, dv, kHeadDim);
+        headnorm(q, G.q_clip.q, kHeads, kHeadDim, 0, !swa, hp.qk_clip);
+        headnorm(r, G.rel_clip.q, kHeads, kRel, 0, !swa, hp.rel_clip);
+        barrier();
+        headnorm(k, 0, kHeadsKv, kHeadDim, 0, false, hp.qk_clip);
+        headnorm(v, 0, kHeadsKv, kHeadDim, 1, false, hp.rms_eps);
+        barrier();
+        trace("q", vi, q, kQDim);
+        trace("k", vi, k, kKvDim);
+        trace("v", vi, v, kKvDim);
+        trace("r", vi, r, kRel * kHeads);
+        {
+            Push p;
+            p.a[0] = k; p.a[1] = v; p.a[2] = kc[slot]; p.a[3] = vc[slot]; p.a[4] = step_addr;
+            p.u[0] = kKvDim; p.u[1] = swa ? kWindow : 0;
+            dispatch("kvstore", p, kKvDim / 256);
+        }
+        barrier();
+        const uint64_t attn_raw = act(kQDim);
+        {
+            Push p;
+            p.a[0] = q; p.a[1] = r; p.a[2] = sinks; p.a[3] = G.rel_bias.q; p.a[4] = kc[slot]; p.a[5] = vc[slot];
+            p.a[6] = attn_raw; p.a[7] = scratch; p.a[8] = step_addr;
+            p.u[0] = swa ? kWindow : 0; p.u[1] = uint32_t(max_ctx); p.u[2] = kHeads / kHeadsKv;
+            p.f[0] = 1.0f / std::sqrt(float(kHeadDim));
+            dispatch("attn", p, kHeads);
+        }
+        barrier();
+        const uint64_t attn = act(kQDim);
+        ew(1, kQDim, {attn_raw, gate, attn});
+        barrier();
+        trace("attn", vi, attn, kQDim);
+        const uint64_t o = act(kEmbd), oc = act(kEmbd);
+        gemv(G.wo, attn, o, kQDim, kEmbd);
+        barrier();
+        conv(o, G.attn_post_conv, slot, kConvOffAttn, oc, kEmbd, 0, 0);
+        barrier();
+        trace("attn_out", vi, oc, kEmbd);
+
+        uint64_t h;
+        if (vis.layer % kBlock == 0) {
+            blks.push_back(cur);
+            h = oc;
+        } else {
+            h = act(kEmbd);
+            ew(0, kEmbd, {cur, oc, h});
+            barrier();
+        }
+        std::vector<uint64_t> st = blks;
+        st.push_back(h);
+        uint64_t x = mix(st, G.ffn_res_query, 1);
+        barrier();
+        if (msgs) x = control({x}, {msgs + 3 * kEmbd * 4}, G, {3})[0];
+        const uint64_t xn = act(kEmbd);
+        rmsnorm({{x, xn, G.ffn_norm.q}}, kEmbd, hp.rms_eps);
+        barrier();
+        trace("ffn_in", vi, xn, kEmbd);
+
+        const uint64_t lg = act(kExperts), ids = act(kExpertsUsed), wts = act(kExpertsUsed);
+        gemv(G.gate_inp, xn, lg, kEmbd, kExperts);
+        barrier();
+        {
+            Push p;
+            p.a[0] = lg; p.a[1] = G.exp_probs_b.q; p.a[2] = ids; p.a[3] = wts;
+            p.f[0] = hp.route_scale;
+            dispatch("topk", p, 1);
+        }
+        barrier();
+        trace("moe_ids", vi, ids, kExpertsUsed, true);
+        const uint64_t gu = act(kExpertsUsed * 2 * kFf), a = act(kExpertsUsed * kFf), ey = act(kExpertsUsed * kEmbd);
+        gemv(G.gate_up_exps, xn, gu, kEmbd, 2 * kFf, kExpertsUsed, ids, 0, 2 * kFf);
+        barrier();
+        ew(2, kExpertsUsed * kFf, {gu, a}, {uint32_t(kFf)}, {hp.situ_beta, hp.situ_lin_beta});
+        barrier();
+        gemv(G.down_exps, a, ey, kFf, kEmbd, kExpertsUsed, ids, kFf, kEmbd);
+        barrier();
+        const uint64_t y = act(kEmbd), yc = act(kEmbd), lout = act(kEmbd);
+        ew(3, kEmbd, {ey, wts, y}, {uint32_t(kExpertsUsed), uint32_t(kEmbd)});
+        barrier();
+        conv(y, G.ffn_post_conv, slot, kConvOffFfn, yc, kEmbd, 0, 0);
+        barrier();
+        trace("ffn_out", vi, yc, kEmbd);
+        ew(0, kEmbd, {h, yc, lout});
+        barrier();
+        trace("l_out", vi, lout, kEmbd);
+        return lout;
+    }
+
+    void record() {
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VK(vkBeginCommandBuffer(cmd, &bi));
+
+        const uint64_t e = act(kEmbd), x0 = act(kEmbd);
+        {
+            Push p;
+            p.a[0] = tok_embd.q; p.a[1] = tok_embd.s; p.a[2] = e; p.a[3] = step_addr;
+            p.u[0] = kEmbd;
+            dispatch("embed", p, kEmbd / 256);
+        }
+        barrier();
+        rmsnorm({{e, x0, tok_norm.q}}, kEmbd, m.hp.rms_eps);
+        barrier();
+        trace("embd", -1, x0, kEmbd);
+
+        const std::vector<Visit> sched = Model::schedule();
+        uint64_t x = x0, prelude = 0, bank_out = 0;
+        std::vector<uint64_t> blks, prelude_blocks, bank;
+        for (size_t vi = 0; vi < sched.size(); ++vi) {
+            const Visit & v = sched[vi];
+            const bool core = v.layer >= kLoopStart && v.layer < kLoopEnd;
+            if (core && v.layer == kLoopStart) {
+                if (v.pass == 0) {
+                    prelude = x;
+                    prelude_blocks = blks;
+                } else {
+                    bank.assign(blks.begin() + prelude_blocks.size() + 1, blks.end());
+                    bank_out = x;
+                    x = prelude;
+                    blks = prelude_blocks;
+                }
+            }
+            uint64_t msgs = 0;
+            if (core && v.pass > 0) {
+                std::vector<uint64_t> st = bank;
+                st.push_back(bank_out);
+                msgs = mix(st, L[v.layer].msg_query, kCtrl);
+                barrier();
+            }
+            x = record_layer(v, int(vi), x, blks, msgs);
+        }
+
+        std::vector<uint64_t> st = blks;
+        st.push_back(x);
+        const uint64_t hm = mix(st, output_res_query, 1);
+        barrier();
+        const uint64_t hn = act(kEmbd);
+        rmsnorm({{hm, hn, output_norm.q}}, kEmbd, m.hp.rms_eps);
+        barrier();
+        trace("result_norm", -1, hn, kEmbd);
+        gemv(output, hn, logits_addr, kEmbd, kVocab);
+        barrier();
+        ew(5, kVocab, {logits_addr}, {}, {m.hp.logit_softcap});
+
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+        VK(vkEndCommandBuffer(cmd));
+    }
+
+    // the host pointer of an activation address (inside some act block)
+    const uint8_t * host_of(uint64_t addr) {
+        for (int b : arenas[arena_act].blocks) {
+            const Block & B = blocks[b];
+            if (addr >= B.addr && addr < B.addr + B.size) return B.map + (addr - B.addr);
+        }
+        fail("engine: address is not in the activation arena");
+    }
+
+    void init() {
+        init_device();
+        init_pipes();
+        const uint32_t t_sys = find_type(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                                         VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD);
+        const uint32_t t_act = find_type(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD);
+        const uint32_t t_out = find_type(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        arena_weights = new_arena(t_sys, size_t(1) << 30);
+        arena_kv = new_arena(t_sys, size_t(1) << 30);
+        arena_act = new_arena(t_act, size_t(64) << 20);
+        arena_out = new_arena(t_out, size_t(4) << 20);
+        init_weights();
+        init_state();
+        record();
+        std::fprintf(stderr, "engine: recorded %zu traced intermediates; KV for %d positions\n", traces.size(), max_ctx);
+    }
+
+    void reset() {
+        pos = 0;
+        // the conv state lives in host-visible memory: zero it from the host between steps
+        uint8_t * h = const_cast<uint8_t *>(host_of(conv_addr));
+        std::memset(h, 0, conv_bytes);
+    }
+
+    void step(int token, std::vector<float> & out, const Trace & tr) {
+        INK_CHECK(token >= 0 && token < kVocab, "engine: token out of range");
+        INK_CHECK(pos < max_ctx, "engine: context full");
+        struct { uint32_t token, pos; float tau; uint32_t pad; } s{uint32_t(token), uint32_t(pos),
+            m.hp.log_alpha * std::log(std::max(1.0f, float(pos + 1) / m.hp.log_floor)) + 1.0f, 0};
+        std::memcpy(step_map, &s, sizeof s);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        VK(vkQueueSubmit(queue, 1, &si, fence));
+        VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+        VK(vkResetFences(dev, 1, &fence));
+        out.assign(logits_map, logits_map + kVocab);
+        if (tr) {
+            std::vector<float> buf;
+            for (const TraceEntry & t : traces) {
+                const uint8_t * p = host_of(t.addr);
+                buf.resize(t.n);
+                if (t.is_uint) {
+                    for (int i = 0; i < t.n; ++i) { uint32_t u; std::memcpy(&u, p + 4 * i, 4); buf[i] = float(u); }
+                } else {
+                    std::memcpy(buf.data(), p, size_t(t.n) * 4);
+                }
+                tr(t.name.c_str(), t.visit, buf.data(), t.n);
+            }
+        }
+        ++pos;
+    }
+
+    ~Impl() {
+        if (!dev) return;
+        vkDeviceWaitIdle(dev);
+        for (auto & [n, p] : pipes) vkDestroyPipeline(dev, p, nullptr);
+        for (VkShaderModule mod : modules) vkDestroyShaderModule(dev, mod, nullptr);
+        vkDestroyPipelineLayout(dev, layout, nullptr);
+        for (Block & b : blocks) {
+            vkDestroyBuffer(dev, b.buf, nullptr);
+            vkFreeMemory(dev, b.mem, nullptr);
+        }
+        vkDestroyFence(dev, fence, nullptr);
+        vkDestroyCommandPool(dev, pool, nullptr);
+        vkDestroyDevice(dev, nullptr);
+        vkDestroyInstance(instance, nullptr);
+    }
+};
+
+Engine::Engine(const Model & m, int max_ctx) : impl_(std::make_unique<Impl>(m, max_ctx)) { impl_->init(); }
+Engine::~Engine() = default;
+void Engine::reset() { impl_->reset(); }
+void Engine::step(int token, std::vector<float> & logits, const Trace & trace) { impl_->step(token, logits, trace); }
+
+} // namespace ink

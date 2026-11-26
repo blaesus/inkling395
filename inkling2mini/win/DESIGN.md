@@ -1,0 +1,72 @@
+# inkling2mini/win design
+
+The plan for an engine for Thinking Machines' Inkling 2 Mini on `mss1`, natively on Windows. The evidence behind
+the numbers is in [docs/model.md](docs/model.md) (the model's math and byte budget) and
+[docs/experiments.md](docs/experiments.md) (every run). Written 2026-11-26. Every decision below is revised as the
+experiments land, and the revision is recorded here.
+
+## Target
+
+- **Model:** Inkling 2 Mini, text backbone, from `ggml-org/Inkling-2-Mini-GGUF`'s `IQ4_NL` file (17.6 GB). Routed
+  experts of layers 0–19 are at IQ4_NL (imatrix), everything else Q8_0, norms and controllers f32. The
+  [model page](docs/model.md) has the full description.
+- **Box:** `mss1`, a Minisforum MS-S1 MAX, AMD Ryzen AI MAX+ 395 (Strix Halo). It has 32 threads and a Radeon 8060S
+  iGPU (RDNA 3.5, 40 CUs), with 128 GB of LPDDR5X-8000 shared between CPU and GPU. The OS is Windows 11 24H2 with
+  AMD's Vulkan driver 24.20.79.01 (Vulkan 1.3.292).
+- **Workload:** one interactive session, single-stream decode latency first, prompt throughput second.
+
+## Budgets that drive the design
+
+| | |
+|---|---|
+| Weights | 17.62 GB, in system memory the GPU reads directly (heap 0, 62.6 GiB) |
+| Bytes a decode token | ≈ 4.0 GB ([model.md](docs/model.md#bytes-a-token)), so a ~16 ms floor (~64 tok/s) at 256 GB/s peak |
+| KV a position | f16, 4 KB per visit: 8 full-attention visits grow with context, 40 SWA visits are capped at 1,024 positions |
+| Allocation limit | 2 GiB per allocation and per buffer (`maxMemoryAllocationSize`), so weights are uploaded in 1 GiB chunks |
+| Published bar | none for this box. llama.cpp b12774 on it: CPU 10.3 tok/s decode, 71.6 tok/s prompt at 3k; its Vulkan build exits while loading this model |
+
+## Decisions
+
+1. **Vulkan compute, not HIP.** AMD's Windows Vulkan driver exposes everything needed: buffer device addresses,
+   int8/f16 arithmetic and storage, 64-wide subgroups, and cooperative matrices for later. glslc is the only extra
+   tool. HIP for gfx1151 on Windows would add an SDK for no measured gain; revisit only if a kernel is limited by
+   what Vulkan can express.
+2. **No descriptor sets.** Every kernel takes up to 12 device addresses, 8 uints and 8 floats in a single 160-byte
+   push block.
+3. **One recorded command buffer per token.** It covers the whole 48-visit forward pass and is recorded once at
+   start. What varies per token (token id, position, log scale) is read by the kernels from a step buffer the host
+   writes. A step is: write, submit, wait, read logits. There is no per-token recording and no per-token
+   allocation.
+4. **The file's bytes, re-tiled, never requantised.** Q8_0 and IQ4_NL blocks are split at load into contiguous
+   quants and f16 scales, so the kernels read aligned words. The values are the GGUF's.
+5. **f32 activations, f32 accumulation, f16 KV.** This matches llama.cpp's default cache type. Unlike llama.cpp's CPU
+   path, activations are not quantised to 8 bits for the matmuls.
+6. **Two independent implementations, checked against each other op by op.** `cpu_ref` is plain C++ from the model
+   page. `inkling --check` runs both on the same tokens and compares every named intermediate. Greedy agreement with
+   llama.cpp is the outside check.
+7. **Specialised.** Every shape is a compile-time constant (`model.h`). A file with other shapes, another
+   architecture or a varying loop is refused at load, never guessed at.
+8. **Text only for now.** No vision, no drafter.
+
+## Milestones
+
+| # | What | State |
+|---|---|---|
+| M0 | GGUF reader, model binding, CPU reference; greedy-identical to llama.cpp | **done** 2026-11-26 |
+| M1 | GPU engine, decode path, the CPU reference's numbers to 1e-4 | **done** 2026-11-26: 3e-5, 38.8 tok/s |
+| M2 | Long context: past the 1,024 window and extent, greedy-identical to llama.cpp | **done** 2026-11-26 at 2,955 tokens |
+| M3 | Batched prompt processing (GEMM over a chunk of tokens, chunked attention), target ≥ 500 tok/s | next |
+| M4 | Decode toward the floor: fewer barriers, fused small ops, split-K attention for long contexts | |
+| M5 | Tokenizer (the `inkling2` pre-tokenizer and BPE merges) and the chat template, in the engine | |
+| M6 | An OpenAI-compatible server on mss1, reachable from the tailnet | |
+
+## Risks and open questions
+
+- **How close to the model's true outputs.** llama.cpp is the only outside reference here, and it quantises activations
+  on CPU. At 2,955 tokens the two agree on every greedy token, but their top-5 log-probabilities differ by 0.28 nats on
+  average. The BF16 checkpoint through transformers would settle how much of that is llama.cpp's, but it needs
+  52 GB and a torch stack that isn't installed.
+- **llama.cpp's Vulkan build exits silently while loading this model on mss1**, after "Failed to allocate pinned
+  memory". That rules it out as a GPU baseline. It is not investigated.
+- **Shared memory with WSL.** The WSL VM may take up to 96 GB of the 128. With it full, Windows keeps about 30 GiB,
+  enough for the 17.6 GB of weights but not much more.

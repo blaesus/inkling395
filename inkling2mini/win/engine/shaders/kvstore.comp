@@ -1,0 +1,16 @@
+#version 460
+// Store this position's K and V (f16) in the visit's cache: row pos, or pos mod window for SWA layers.
+//   a0 k  a1 v  a2 K cache  a3 V cache  a4 step   u0 width (1024)  u1 ring rows (0 = linear)
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint n = pc.u[0];
+    if (i >= n) return;
+    const uint pos = Step(pc.a[4]).pos;
+    const uint row = pc.u[1] != 0 ? pos % pc.u[1] : pos;
+    H16(pc.a[2]).v[row * n + i] = float16_t(F32(pc.a[0]).v[i]);
+    H16(pc.a[3]).v[row * n + i] = float16_t(F32(pc.a[1]).v[i]);
+}

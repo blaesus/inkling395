@@ -1,0 +1,49 @@
+#version 460
+// Per-head normalisation in place, a workgroup a head.
+//   mode 0 (clip): x *= scale_h (if a1), then x *= t / max(|x|, t), then x *= tau (if u2)
+//   mode 1 (rms):  x /= sqrt(mean(x^2) + eps)
+//   a0 x  a1 per-head scale (0 = none)  a2 step   u0 head dim  u1 mode  u2 apply tau   f0 threshold or eps
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+shared float part[64];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint d = pc.u[0];
+    F32 x = F32(pc.a[0] + uint64_t(h) * d * 4ul);
+    float v[2];
+    float s = 0.0;
+    for (uint k = 0; k < 2u; ++k) {
+        const uint i = tid + 64u * k;
+        v[k] = 0.0;
+        if (i < d) {
+            v[k] = x.v[i];
+            if (pc.u[1] == 0 && pc.a[1] != 0) v[k] *= F32(pc.a[1]).v[h * d + i];
+            s += v[k] * v[k];
+        }
+    }
+    s = subgroupAdd(s);
+    if (subgroupElect()) part[gl_SubgroupID] = s;
+    barrier();
+    if (tid == 0) {
+        float t = 0.0;
+        for (uint k = 0; k < gl_NumSubgroups; ++k) t += part[k];
+        part[63] = t;
+    }
+    barrier();
+    const float ss = part[63];
+    float k_scale;
+    if (pc.u[1] == 0) {
+        const float t = pc.f[0];
+        k_scale = t / max(sqrt(ss), t);
+        if (pc.u[2] != 0) k_scale *= Step(pc.a[2]).tau;
+    } else {
+        k_scale = 1.0 / sqrt(ss / float(d) + pc.f[0]);
+    }
+    for (uint k = 0; k < 2u; ++k) {
+        const uint i = tid + 64u * k;
+        if (i < d) x.v[i] = v[k] * k_scale;
+    }
+}

@@ -1,0 +1,17 @@
+#version 460
+// The token's embedding row from the repacked Q8_0 table: out[i] = d[block] * q[i].
+//   a0 quants  a1 scales  a2 out  a3 step   u0 row length
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint n = pc.u[0];
+    if (i >= n) return;
+    const uint tok = Step(pc.a[3]).token;
+    const uint w = U32(pc.a[0] + uint64_t(tok) * n).v[i >> 2];
+    const int q = int(unpack8(int(w))[i & 3u]);
+    const float d = float(H16(pc.a[1] + uint64_t(tok) * (n / 32u) * 2ul).v[i >> 5]);
+    F32(pc.a[2]).v[i] = d * float(q);
+}

@@ -1,0 +1,104 @@
+#version 460
+// Decode attention for one query position, a workgroup a head:
+//   s_j = q.k_j / sqrt(d) + (table[min(dist_j, extent)] - sink),  table[d] = rel_bias[d] . r_h (0 at d = extent)
+//   out = sum_j exp(s_j) v_j / (sum_j exp(s_j) + exp(0))           a zero sink logit
+// Keys: positions 0..pos, or the last `window` of them for SWA layers (stored in a ring).
+//   a0 q [24][128]  a1 r [24][16]  a2 sinks [24]  a3 rel_bias [1024][16]  a4 K cache  a5 V cache
+//   a6 out [24][128]  a7 score scratch [24][u1]  a8 step
+//   u0 SWA window (0 = full)  u1 scratch stride  u2 heads per kv head  f0 kq scale
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+const uint D = 128u;
+const uint KVW = 1024u;      // K/V row width: 8 kv heads x 128
+const uint EXTENT = 1024u;
+const uint NREL = 16u;
+
+shared float tbl[EXTENT + 1u];
+shared vec4 qsh[D / 4u];
+shared float red[64];
+shared float osum[2][D];
+
+float reduce_max(float v) {
+    v = subgroupMax(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float m = red[0];
+    for (uint k = 1; k < gl_NumSubgroups; ++k) m = max(m, red[k]);
+    barrier();
+    return m;
+}
+
+float reduce_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float m = 0.0;
+    for (uint k = 0; k < gl_NumSubgroups; ++k) m += red[k];
+    barrier();
+    return m;
+}
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint g = h / pc.u[2];
+    const uint pos = Step(pc.a[8]).pos;
+    const uint win = pc.u[0];
+    const uint lo = (win != 0 && pos + 1u > win) ? pos + 1u - win : 0u;
+    const uint n = pos - lo + 1u;
+
+    F32 r = F32(pc.a[1]);
+    F32 rb = F32(pc.a[3]);
+    const float sink = F32(pc.a[2]).v[h];
+    for (uint d = tid; d <= EXTENT; d += 256u) {
+        float b = 0.0;
+        if (d < EXTENT) {
+            for (uint k = 0; k < NREL; ++k) b += rb.v[d * NREL + k] * r.v[h * NREL + k];
+        }
+        tbl[d] = b - sink;
+    }
+    if (tid < D / 4u) qsh[tid] = V4(pc.a[0]).v[h * (D / 4u) + tid];
+    barrier();
+
+    H16V4 kc = H16V4(pc.a[4]);
+    F32C sc = F32C(pc.a[7] + uint64_t(h) * pc.u[1] * 4ul);
+    const float scale = pc.f[0];
+    float mx = 0.0;   // the sink logit
+    for (uint j = tid; j < n; j += 256u) {
+        const uint p = lo + j;
+        const uint row = win != 0 ? p % win : p;
+        const uint base = (row * KVW + g * D) / 4u;
+        float dot_ = 0.0;
+        for (uint k = 0; k < D / 4u; ++k) dot_ += dot(vec4(kc.v[base + k]), qsh[k]);
+        const uint dist = pos - p;
+        const float s = dot_ * scale + tbl[min(dist, EXTENT)];
+        sc.v[j] = s;
+        mx = max(mx, s);
+    }
+    mx = reduce_max(mx);
+
+    float sum = 0.0;
+    for (uint j = tid; j < n; j += 256u) {
+        const float e = exp(sc.v[j] - mx);
+        sc.v[j] = e;
+        sum += e;
+    }
+    sum = reduce_sum(sum) + exp(0.0 - mx);
+    memoryBarrierBuffer();
+    barrier();
+
+    H16 vc = H16(pc.a[5]);
+    const uint i = tid & (D - 1u);
+    const uint half_ = tid >> 7;
+    float o = 0.0;
+    for (uint j = half_; j < n; j += 2u) {
+        const uint p = lo + j;
+        const uint row = win != 0 ? p % win : p;
+        o += sc.v[j] * float(vc.v[row * KVW + g * D + i]);
+    }
+    osum[half_][i] = o;
+    barrier();
+    if (tid < D) F32(pc.a[6]).v[h * D + tid] = (osum[0][tid] + osum[1][tid]) / sum;
+}

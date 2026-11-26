@@ -1,0 +1,35 @@
+#version 460
+// The router: p = sigmoid(logit), top 8 by p + bias (ties to the lower index), weights p / (sum + 1e-20) * scale.
+//   a0 logits [128]  a1 bias (0 = none)  a2 ids out [8]  a3 weights out [8]   f0 route scale
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+shared float p[128];
+shared float sel[128];
+
+void main() {
+    const uint e = gl_LocalInvocationID.x;
+    const float l = F32(pc.a[0]).v[e];
+    p[e] = sigm(l);
+    sel[e] = p[e] + (pc.a[1] != 0 ? F32(pc.a[1]).v[e] : 0.0);
+    barrier();
+    if (e == 0) {
+        uint ids[8];
+        float sum = 0.0;
+        for (uint k = 0; k < 8u; ++k) {
+            uint best = 0;
+            float bv = -1e30;
+            for (uint i = 0; i < 128u; ++i) {
+                if (sel[i] > bv) { bv = sel[i]; best = i; }
+            }
+            ids[k] = best;
+            sel[best] = -1e30;
+            sum += p[best];
+        }
+        sum += 1e-20;
+        for (uint k = 0; k < 8u; ++k) {
+            U32(pc.a[2]).v[k] = ids[k];
+            F32(pc.a[3]).v[k] = p[ids[k]] / sum * pc.f[0];
+        }
+    }
+}

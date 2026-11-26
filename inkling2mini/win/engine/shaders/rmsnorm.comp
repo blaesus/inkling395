@@ -1,0 +1,33 @@
+#version 460
+// Up to four RMS norms in one dispatch, a workgroup each: y_z = x_z / sqrt(mean(x_z^2) + eps) * gamma_z.
+//   a[z] x  a[4 + z] y  a[8 + z] gamma (0 = none)   u0 length   f0 eps
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+shared float part[64];
+
+void main() {
+    const uint z = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint n = pc.u[0];
+    F32 x = F32(pc.a[z]);
+    F32 y = F32(pc.a[4 + z]);
+    float s = 0.0;
+    for (uint i = tid; i < n; i += 256u) { const float v = x.v[i]; s += v * v; }
+    s = subgroupAdd(s);
+    if (subgroupElect()) part[gl_SubgroupID] = s;
+    barrier();
+    if (tid == 0) {
+        float t = 0.0;
+        for (uint k = 0; k < gl_NumSubgroups; ++k) t += part[k];
+        part[63] = 1.0 / sqrt(t / float(n) + pc.f[0]);
+    }
+    barrier();
+    const float scale = part[63];
+    const bool has_gamma = pc.a[8 + z] != 0;
+    F32 g = F32(pc.a[8 + z]);
+    for (uint i = tid; i < n; i += 256u) {
+        const float v = x.v[i] * scale;
+        y.v[i] = has_gamma ? v * g.v[i] : v;
+    }
+}
