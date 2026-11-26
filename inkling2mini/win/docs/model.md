@@ -125,6 +125,10 @@ like llama.cpp's conversion, keeps activations in f32 (f16 into the matrix units
 comparison. It dequantises each block of 32, then applies the OCP MX shared exponent `floor(log2 amax) − 2` and
 rounds to the nearest E2M1, ties to even.
 
+`--dense-q8` requantises the BF16 attention projections and output head to Q8_0 (45 dB added-error SQNR, E32),
+which brings the bytes a token to the GGUF's ~4.0 GB with the experts still exact. The router and loop controllers
+are kept BF16 as stored in either mode.
+
 ## Bytes a token
 
 From the file's tensor table, per token at decode:
@@ -139,10 +143,10 @@ From the file's tensor table, per token at decode:
 | **total** | **≈ 4.0** |
 
 At this APU's ~256 GB/s peak (LPDDR5X-8000, 256-bit), that is a **~16 ms floor, ~64 tok/s**, before KV reads.
-The official checkpoint reads **≈ 5.6 GB**:
+The official checkpoint reads **≈ 5.5 GB**:
 - attention 2.57 (BF16);
 - experts 1.58 (NVFP4, as IQ4_NL) and 0.26 (MXFP8);
-- controllers and router 0.29;
+- controllers and router 0.15 (BF16, as stored);
 - output head 0.93 (BF16).
 
 That is a **~22 ms floor, ~46 tok/s**. KV reads

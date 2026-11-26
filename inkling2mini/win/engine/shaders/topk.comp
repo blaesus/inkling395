@@ -1,35 +1,36 @@
 #version 460
 // The router: p = sigmoid(logit), top 8 by p + bias (ties to the lower index), weights p / (sum + 1e-20) * scale.
+// Each thread counts the experts ranked above its own, so the 8 winners find their slots at once; the sum is then
+// taken in rank order, as a serial pick-the-best loop would.
 //   a0 logits [128]  a1 bias (0 = none)  a2 ids out [8]  a3 weights out [8]   f0 route scale
 #include "common.glsl"
 
 layout(local_size_x = 128) in;
-shared float p[128];
 shared float sel[128];
+shared float pk[8];
+shared float total;
 
 void main() {
     const uint e = gl_LocalInvocationID.x;
-    const float l = F32(pc.a[0]).v[e];
-    p[e] = sigm(l);
-    sel[e] = p[e] + (pc.a[1] != 0 ? F32(pc.a[1]).v[e] : 0.0);
+    const float p = sigm(F32(pc.a[0]).v[e]);
+    const float se = p + (pc.a[1] != 0 ? F32(pc.a[1]).v[e] : 0.0);
+    sel[e] = se;
+    barrier();
+    uint rank = 0;
+    for (uint i = 0; i < 128u; ++i) {
+        const float si = sel[i];
+        rank += (si > se || (si == se && i < e)) ? 1u : 0u;
+    }
+    if (rank < 8u) pk[rank] = p;
     barrier();
     if (e == 0) {
-        uint ids[8];
         float sum = 0.0;
-        for (uint k = 0; k < 8u; ++k) {
-            uint best = 0;
-            float bv = -1e30;
-            for (uint i = 0; i < 128u; ++i) {
-                if (sel[i] > bv) { bv = sel[i]; best = i; }
-            }
-            ids[k] = best;
-            sel[best] = -1e30;
-            sum += p[best];
-        }
-        sum += 1e-20;
-        for (uint k = 0; k < 8u; ++k) {
-            U32(pc.a[2]).v[k] = ids[k];
-            F32(pc.a[3]).v[k] = p[ids[k]] / sum * pc.f[0];
-        }
+        for (uint k = 0; k < 8u; ++k) sum += pk[k];
+        total = sum + 1e-20;
+    }
+    barrier();
+    if (rank < 8u) {
+        U32(pc.a[2]).v[rank] = e;
+        F32(pc.a[3]).v[rank] = p / total * pc.f[0];
     }
 }

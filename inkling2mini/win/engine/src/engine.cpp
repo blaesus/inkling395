@@ -70,6 +70,7 @@ struct GTensor {
     uint64_t q = 0, s = 0;
     uint64_t q_expert = 0, s_expert = 0;   // bytes per expert (3D tensors)
     uint64_t g = 0;                        // NVFP4: f32 global scale an expert
+    bool f32_math = false;                 // prefill: the f32 FMA GEMM, not f16 matrix units (router, controllers)
 };
 
 // the kernels' format for a weight type (the FMT specialisation of gemv, gemm_cm and the pipeline suffix)
@@ -377,6 +378,7 @@ struct Engine::Impl {
         make_pipe("gemv_mxfp4", "gemv", 6);
         for (const char * n : {"ew", "rmsnorm", "headnorm", "conv", "kvstore", "attn_split", "attn_merge", "mix", "topk", "embed"}) make_pipe(n, n);
         make_pipe("gemm_f32", "gemm", 0);
+        make_pipe("gemm_bf16_f32", "gemm", 3);
         make_pipe("gemm_q8_0", "gemm_cm", 1, 32);
         make_pipe("gemm_iq4_nl", "gemm_cm", 2, 32);
         make_pipe("gemm_bf16", "gemm_cm", 3, 32);
@@ -528,11 +530,13 @@ struct Engine::Impl {
             d.v_inp_norm = up(s.v_inp_norm); d.k_conv_proj = up(s.k_conv_proj); d.v_conv_proj = up(s.v_conv_proj);
             d.attn_res_query = up(s.attn_res_query); d.ffn_res_query = up(s.ffn_res_query);
             d.ffn_norm = up(s.ffn_norm); d.gate_inp = up(s.gate_inp); d.exp_probs_b = up(s.exp_probs_b);
+            d.gate_inp.f32_math = true;
             d.gate_up_exps = up(s.gate_up_exps); d.down_exps = up(s.down_exps); d.msg_query = up(s.msg_query);
             for (int c = 0; c < kCtrl; ++c) {
                 d.ctrl_down[c] = up(s.ctrl_down[c]);
                 d.ctrl_gain[c] = up(s.ctrl_gain[c]);
                 d.ctrl_forget[c] = up(s.ctrl_forget[c]);
+                d.ctrl_down[c].f32_math = d.ctrl_gain[c].f32_math = d.ctrl_forget[c].f32_math = true;
             }
         }
         size_t total = 0;
@@ -598,7 +602,8 @@ struct Engine::Impl {
         p.u[0] = uint32_t(n_in); p.u[1] = uint32_t(n_out); p.u[2] = uint32_t(x_stride); p.u[3] = uint32_t(y_stride);
         p.u[4] = accumulate ? 1 : 0;
         p.a[7] = w.g;
-        dispatch((std::string("gemv_") + fmt_name(w.type)).c_str(), p, uint32_t((n_out + 3) / 4), uint32_t(nz));
+        const int rpw = w.type == INK_NVFP4 ? 8 : 4;   // rows a workgroup, as gemv.comp's RPW
+        dispatch((std::string("gemv_") + fmt_name(w.type)).c_str(), p, uint32_t((n_out + rpw - 1) / rpw), uint32_t(nz));
     }
 
     void ew(uint32_t op, uint32_t n, std::initializer_list<uint64_t> addrs, std::initializer_list<uint32_t> us = {},
@@ -650,7 +655,7 @@ struct Engine::Impl {
         for (size_t s = 0; s < states.size(); ++s) p.a[s] = states[s];
         p.a[8] = q.q; p.a[9] = out;
         p.u[0] = uint32_t(states.size()); p.u[1] = kEmbd;
-        dispatch("mix", p, uint32_t(nq));
+        dispatch("mix", p, uint32_t(nq), uint32_t((kEmbd + 255) / 256));
         return out;
     }
 
@@ -926,9 +931,11 @@ struct Engine::Impl {
         p.u[0] = uint32_t(n_in); p.u[1] = uint32_t(n_out); p.u[2] = uint32_t(x_stride); p.u[3] = uint32_t(y_stride);
         p.u[4] = uint32_t(xsel);
         p.a[9] = w.g;
-        const std::string pipe_s = std::string("gemm_") + fmt_name(w.type);
+        const bool fma = w.type == GGML_F32 || (w.type == GGML_BF16 && w.f32_math);
+        INK_CHECK(!w.f32_math || fma, "engine: f32 math wanted for a " + std::string(fmt_name(w.type)) + " tensor");
+        const std::string pipe_s = w.type == GGML_BF16 && fma ? "gemm_bf16_f32" : std::string("gemm_") + fmt_name(w.type);
         const char * pipe = pipe_s.c_str();
-        const uint32_t bm = w.type == GGML_F32 ? 64 : 128;   // gemm (f32 FMA) tiles 64 rows, gemm_cm 128
+        const uint32_t bm = fma ? 64 : 128;   // gemm (f32 FMA) tiles 64 rows, gemm_cm 128
         dispatch(pipe, p, uint32_t((n_out + bm - 1) / bm), uint32_t(kChunk / 64), offs ? uint32_t(kExperts) : 1u);
     }
     void p_dense(const GTensor & w, uint64_t x, uint64_t y, int n_in, int n_out) { p_gemm(w, x, y, n_in, n_out, n_in, n_out); }
@@ -1384,7 +1391,32 @@ struct Engine::Impl {
         std::memset(h, 0, conv_bytes);
     }
 
+    bool in_flight = false;
+    void submit(int token) {
+        INK_CHECK(!in_flight, "engine: submit while a step is in flight");
+        INK_CHECK(token >= 0 && token < kVocab, "engine: token out of range");
+        INK_CHECK(pos < max_ctx, "engine: context full");
+        struct { uint32_t token, pos; float tau; uint32_t pad; } s{uint32_t(token), uint32_t(pos),
+            m.hp.log_alpha * std::log(std::max(1.0f, float(pos + 1) / m.hp.log_floor)) + 1.0f, 0};
+        std::memcpy(step_map, &s, sizeof s);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &dcmd;
+        VK(vkQueueSubmit(queue, 1, &si, fence));
+        in_flight = true;
+    }
+    void wait(std::vector<float> & out) {
+        INK_CHECK(in_flight, "engine: wait with no step in flight");
+        VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+        VK(vkResetFences(dev, 1, &fence));
+        in_flight = false;
+        collect(0);
+        out.assign(logits_map, logits_map + kVocab);
+        ++pos;
+    }
+
     void step(int token, std::vector<float> & out, const Trace & tr) {
+        INK_CHECK(!in_flight, "engine: step while a step is in flight");
         INK_CHECK(token >= 0 && token < kVocab, "engine: token out of range");
         INK_CHECK(pos < max_ctx, "engine: context full");
         struct { uint32_t token, pos; float tau; uint32_t pad; } s{uint32_t(token), uint32_t(pos),
@@ -1437,6 +1469,8 @@ void Engine::report() { impl_->report(); }
 Engine::~Engine() = default;
 void Engine::reset() { impl_->reset(); }
 void Engine::step(int token, std::vector<float> & logits, const Trace & trace) { impl_->step(token, logits, trace); }
+void Engine::submit(int token) { impl_->submit(token); }
+void Engine::wait(std::vector<float> & logits) { impl_->wait(logits); }
 void Engine::prefill(const std::vector<int> & tokens, std::vector<float> & logits) { impl_->prefill(tokens, logits); }
 void Engine::prefill_debug(const Trace2 & tr) { impl_->prefill_debug(tr); }
 

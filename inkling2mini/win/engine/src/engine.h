@@ -18,6 +18,10 @@ public:
     // run token at the next position; logits gets kVocab values. With a trace, every intermediate the
     // CPU reference names is read back after the step (slow; for --check only).
     void step(int token, std::vector<float> & logits, const Trace & trace = {});
+    // step split in two, so the host can work while the GPU runs: submit starts token at the next position,
+    // wait blocks until it is done and fills logits. Nothing else may be called in between.
+    void submit(int token);
+    void wait(std::vector<float> & logits);
     // run a prompt at the next positions, in chunks (batched matmuls); logits gets the last token's
     void prefill(const std::vector<int> & tokens, std::vector<float> & logits);
     // after a prefill: the last chunk's layer outputs (l_out) and expert ids (moe_ids), per visit and row

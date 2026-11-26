@@ -6,7 +6,8 @@
 //
 // The GPU backend runs the prompt in batched chunks; --serial runs it one token at a time instead.
 // --model takes a GGUF file or the official checkpoint's directory; --nvfp4-as-mxfp4 (official only) requantises
-// its NVFP4 experts to MXFP4 at load, as AMD's ROCm blog does for MI350, to measure what that costs here.
+// its NVFP4 experts to MXFP4 at load, as AMD's ROCm blog does for MI350, to measure what that costs here;
+// --dense-q8 (official only) requantises its BF16 attention projections and output head to Q8_0, for speed.
 //
 // Greedy decoding. --json writes, per generated position, the chosen token and the top log-probabilities,
 // for ref/compare.py to set beside llama.cpp's.
@@ -29,7 +30,7 @@ struct Args {
     std::string model, json, tokens, tokens_file, backend = "gpu";
     int n = 32, top = 5, ctx = 4096;
     bool check = false, check_prefill = false, quiet = false, serial = false, profile = false;
-    bool mxfp4 = false;     // --nvfp4-as-mxfp4: the official checkpoint's NVFP4 experts requantised to MXFP4
+    OfficialOptions off;    // --nvfp4-as-mxfp4, --dense-q8 (gguf.h)
 };
 
 Args parse(int argc, char ** argv) {
@@ -51,7 +52,8 @@ Args parse(int argc, char ** argv) {
         else if (k == "--check") a.check = true;
         else if (k == "--check-prefill") a.check_prefill = true;
         else if (k == "--serial") a.serial = true;
-        else if (k == "--nvfp4-as-mxfp4") a.mxfp4 = true;
+        else if (k == "--nvfp4-as-mxfp4") a.off.nvfp4_as_mxfp4 = true;
+        else if (k == "--dense-q8") a.off.dense_q8 = true;
         else if (k == "--profile") a.profile = true;
         else if (k == "--quiet") a.quiet = true;
         else fail("unknown argument " + k);
@@ -253,7 +255,7 @@ int main(int argc, char ** argv) {
         INK_CHECK(!prompt.empty(), "no prompt tokens (--tokens or --tokens-file)");
 
         double t0 = now_s();
-        Model m(a.model, a.mxfp4);
+        Model m(a.model, a.off);
         Vocab vocab(m.file());
         std::fprintf(stderr, "model mapped in %.2f s, %zu tensors\n", now_s() - t0, m.file().tensors().size());
 
@@ -284,14 +286,23 @@ int main(int argc, char ** argv) {
         std::vector<int> out;
         std::vector<std::vector<Top>> tops;
         t0 = now_s();
+        // the GPU starts the next token as soon as the argmax is known; the top log-probabilities of the
+        // previous logits are worked out while it runs (top_k breaks ties to the lower id, as argmax does)
+        std::vector<float> prev;
         for (int i = 0; i < a.n; ++i) {
-            std::vector<Top> t = top_k(logits, std::max(1, a.top));
-            tops.push_back(t);
-            const int next = t[0].id;
+            const int next = argmax(logits);
             out.push_back(next);
             if (!a.quiet) { std::printf("%s", vocab.piece(next).c_str()); std::fflush(stdout); }
-            if (uint32_t(next) == m.hp.eos || i + 1 == a.n) break;
-            step(next);
+            if (uint32_t(next) == m.hp.eos || i + 1 == a.n) { tops.push_back(top_k(logits, std::max(1, a.top))); break; }
+            if (eng) {
+                prev.swap(logits);
+                eng->submit(next);
+                tops.push_back(top_k(prev, std::max(1, a.top)));
+                eng->wait(logits);
+            } else {
+                tops.push_back(top_k(logits, std::max(1, a.top)));
+                step(next);
+            }
         }
         const double t_gen = now_s() - t0;
         if (!a.quiet) std::printf("\n");

@@ -15,15 +15,17 @@ iGPU, running Windows 11 natively, with Vulkan compute and no ROCm. Started 2026
 
   | | this engine | llama.cpp b12774 Vulkan | llama.cpp b12774 CPU |
   |---|---|---|---|
-  | decode, short context | **38.6 tok/s** | 34.2 tok/s | 10.3 tok/s |
-  | decode at ~3k context | **31.5 tok/s** | | 11.2 tok/s |
+  | decode, short context | **41.1 tok/s** | 34.2 tok/s | 10.3 tok/s |
+  | decode at ~3k context | **38.0 tok/s** | | 11.2 tok/s |
   | prompt, 2,955 tokens | **517 tok/s** (batched, 512-token chunks) | 487 tok/s (pp2048) | 71.6 tok/s |
   | prompt, 100,000 tokens | **138.7 tok/s** (721 s) | 62.1 tok/s (1,610 s) | |
-  | decode at 100K context | **13.7 tok/s** | 13.1 tok/s | |
+  | decode at 100K context | **18.9 tok/s** | 13.1 tok/s | |
 
   The official checkpoint (NVFP4 + MXFP8 experts, BF16 elsewhere; `--model <its directory>`) reads ~40% more bytes per
-  token than the GGUF. It runs at 24.7 tok/s decode and 385 tok/s on the long prompt, greedy-identical to the CPU
-  reference ([E26–E29](docs/experiments.md)).
+  token than the GGUF. Exact, it runs at 29.3 tok/s short decode, 28.4 at 3k and ~420 tok/s on the long prompt,
+  greedy-identical to the CPU reference. With `--dense-q8` (attention and output head in Q8_0, experts exact) it runs
+  at 40.7 / 39.1 tok/s, as fast as the GGUF and closer to the official weights than the GGUF is
+  ([E26–E33](docs/experiments.md)).
 
   On AMD's driver 26.11.2 (2026-11-26). The older driver, 24.20.79.01, crashed llama.cpp's Vulkan matmuls
   ([E15–E22](docs/experiments.md)). The decode floor
@@ -48,6 +50,7 @@ build\inkling.exe --model ... --tokens-file build\long.tokens --profile         
 build\inkling.exe --model ... --tokens-file build\l100k.tokens --ctx 100096 --n 64          rem 100K context (E25)
 build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --tokens ...              rem the official checkpoint
 build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --nvfp4-as-mxfp4 ...      rem its NVFP4 as MXFP4 (E29)
+build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --dense-q8 ...            rem dense weights as Q8_0 (E32)
 ```
 
 Needs the Vulkan SDK (glslc; `C:\VulkanSDK\1.4.363.1`), LLVM clang++ and VS Build Tools 2022, all installed on mss1.

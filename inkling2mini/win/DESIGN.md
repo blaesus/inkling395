@@ -65,7 +65,7 @@ experiments land, and the revision is recorded here.
 | M2 | Long context: past the 1,024 window and extent, greedy-identical to llama.cpp | **done** 2026-11-26 at 2,955 tokens |
 | M3 | Batched prompt processing (GEMM over a chunk of tokens, chunked attention), target ≥ 500 tok/s | **done** 2026-11-26 at **435 tok/s** (2,955 tokens), greedy-identical to llama.cpp; the last 15% to target moves to M4. 485 tok/s on driver 26.11.2 (E22) |
 | M4 | Decode toward the floor: fewer barriers, fused small ops, split-K attention for long contexts (30% of a token at 1.5k); prompt GEMM occupancy and GQA-shared prompt attention | split-K, GQA-shared decode attention **done** 2026-11-26 (E24: 31.5 tok/s at 3k, 13.7 at 100K). Prompt attention at 100K is next: 138.7 tok/s there |
-| M4b | The official NVFP4 checkpoint (safetensors, FP4 E2M1 + FP8 scales) beside the GGUF, both profiled | **done** 2026-11-26 (E26–E29): exact NVFP4 / MXFP8 / BF16, greedy-identical to the CPU reference; 24.7 tok/s decode, 385 tok/s prompt. Activation quantisation not emulated |
+| M4b | The official NVFP4 checkpoint (safetensors, FP4 E2M1 + FP8 scales) beside the GGUF, both profiled | **done** 2026-11-26 (E26–E33): exact NVFP4 / MXFP8 / BF16, greedy-identical to the CPU reference; 29.3 tok/s decode exact, 40.7 with `--dense-q8`; ~420–460 tok/s prompt. Activation quantisation not emulated. Next: the official drafter (`mtp.safetensors`: 3 layers, block of 8, Markov head) for speculative decoding |
 | M5 | Tokenizer (the `inkling2` pre-tokenizer and BPE merges) and the chat template, in the engine | |
 | M6 | An OpenAI-compatible server on mss1, reachable from the tailnet | |
 

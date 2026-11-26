@@ -52,7 +52,7 @@ class Gguf {
 public:
     explicit Gguf(const std::string & path);
     // the official checkpoint directory (config.json, model-*.safetensors), imported; see official.cpp
-    friend std::unique_ptr<Gguf> load_official(const std::string & dir, bool nvfp4_as_mxfp4);
+    friend std::unique_ptr<Gguf> load_official(const std::string & dir, const struct OfficialOptions & o);
     ~Gguf();
     Gguf(const Gguf &) = delete;
     Gguf & operator=(const Gguf &) = delete;
@@ -90,6 +90,11 @@ private:
     std::vector<std::vector<uint8_t>> owned_;   // imported tensors that could not be used in place
 };
 
-std::unique_ptr<Gguf> load_official(const std::string & dir, bool nvfp4_as_mxfp4 = false);
+// how the official checkpoint is imported; the defaults keep every weight exactly as published
+struct OfficialOptions {
+    bool nvfp4_as_mxfp4 = false;   // NVFP4 experts requantised to MXFP4 (AMD's ROCm-blog recipe)
+    bool dense_q8 = false;         // BF16 attention projections and output head requantised to Q8_0
+};
+std::unique_ptr<Gguf> load_official(const std::string & dir, const OfficialOptions & o);
 
 } // namespace ink

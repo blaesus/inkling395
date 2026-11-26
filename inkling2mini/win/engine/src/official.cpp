@@ -61,7 +61,8 @@ uint8_t to_e2m1(float x) {
     return uint8_t(best | (x < 0 ? 8 : 0));
 }
 
-std::unique_ptr<Gguf> load_official(const std::string & dir_s, bool nvfp4_as_mxfp4) {
+std::unique_ptr<Gguf> load_official(const std::string & dir_s, const OfficialOptions & opt) {
+    const bool nvfp4_as_mxfp4 = opt.nvfp4_as_mxfp4;
     namespace fs = std::filesystem;
     const fs::path dir(dir_s);
     std::unique_ptr<Gguf> g(new Gguf());
@@ -218,11 +219,51 @@ std::unique_ptr<Gguf> load_official(const std::string & dir_s, bool nvfp4_as_mxf
     auto f32 = [&](const std::string & gname, const std::string & sname, std::initializer_list<int64_t> ne) {
         f32_from(gname, get(sname), ne, nullptr);
     };
-    // a BF16 matrix [rows][cols], used in place: ne = {cols, rows}
-    auto bf16 = [&](const std::string & gname, const std::string & sname, int64_t rows, int64_t cols) {
+    // a small tensor kept as stored: BF16 in place (exact, half the bytes of F32), anything else as F32
+    auto small = [&](const std::string & gname, const std::string & sname, std::initializer_list<int64_t> ne) {
+        const StTensor & s = get(sname);
+        int64_t n = 1;
+        for (int64_t d : ne) n *= d;
+        if (s.dtype != "BF16") { f32_from(gname, s, ne, nullptr); return; }
+        INK_CHECK(n == s.numel(), "official: " + gname + " element count");
+        push(gname, GGML_BF16, ne, s.data);
+    };
+    ThreadPool qpool;
+    double q8_sig = 0, q8_err = 0;   // --dense-q8: energy of the BF16 weights and of the requantisation error
+    // a BF16 matrix [rows][cols], used in place: ne = {cols, rows}; with --dense-q8 (q8 true) requantised to Q8_0
+    auto bf16 = [&](const std::string & gname, const std::string & sname, int64_t rows, int64_t cols, bool q8 = true) {
         const StTensor & s = get(sname);
         INK_CHECK(s.dtype == "BF16" && s.shape == std::vector<int64_t>({rows, cols}), "official: " + sname + " shape/type");
-        push(gname, GGML_BF16, {cols, rows}, s.data);
+        if (!opt.dense_q8 || !q8 || cols % 32) { push(gname, GGML_BF16, {cols, rows}, s.data); return; }
+        const size_t rb = size_t(cols / 32) * 34;
+        uint8_t * out = own(size_t(rows) * rb);
+        std::vector<double> sig(static_cast<size_t>(rows)), err(static_cast<size_t>(rows));
+        qpool.parallel_for(rows, [&](int64_t r) {
+            double es = 0, ee = 0;
+            for (int64_t b = 0; b < cols / 32; ++b) {
+                float v[32], amax = 0;
+                for (int i = 0; i < 32; ++i) {
+                    v[i] = bf16_to_f32(rd16(s.data + 2 * (size_t(r) * cols + b * 32 + i)));
+                    amax = std::max(amax, std::fabs(v[i]));
+                }
+                // the f16-rounded scale is what the kernels use, so the quants are rounded against it
+                const uint16_t dh = f32_to_f16(amax / 127.0f);
+                const float d = f16_to_f32(dh);
+                uint8_t * blk = out + size_t(r) * rb + b * 34;
+                std::memcpy(blk, &dh, 2);
+                for (int i = 0; i < 32; ++i) {
+                    const int q = d > 0 ? int(std::clamp(std::nearbyint(v[i] / d), -127.0f, 127.0f)) : 0;
+                    blk[2 + i] = uint8_t(int8_t(q));
+                    const double y = double(d) * q;
+                    es += double(v[i]) * v[i];
+                    ee += (v[i] - y) * (v[i] - y);
+                }
+            }
+            sig[size_t(r)] = es;
+            err[size_t(r)] = ee;
+        }, 64);
+        for (int64_t r = 0; r < rows; ++r) { q8_sig += sig[size_t(r)]; q8_err += err[size_t(r)]; }
+        push(gname, GGML_Q8_0, {cols, rows}, out);
     };
 
     const int64_t E = c["n_routed_experts"].integer(), H = c["hidden_size"].integer(), F = c["intermediate_size"].integer();
@@ -344,7 +385,7 @@ std::unique_ptr<Gguf> load_official(const std::string & dir_s, bool nvfp4_as_mxf
     const int64_t V = c["vocab_size"].integer(), G = loop["gate_rank"].integer();
     const int64_t core0 = loop["core_start"].integer(), core1 = loop["core_end"].integer();
 
-    bf16("token_embd.weight", "embed.weight", V, H);
+    bf16("token_embd.weight", "embed.weight", V, H, false);   // a row a token: nothing to gain
     f32("token_embd_norm.weight", "embed_norm.weight", {H});
     bf16("output.weight", "unembed.weight", V, H);
     f32("output_norm.weight", "norm.weight", {H});
@@ -391,7 +432,7 @@ std::unique_ptr<Gguf> load_official(const std::string & dir_s, bool nvfp4_as_mxf
         }
         f32(b + "ffn_res_query.weight", "attn_res.mlp_queries." + std::to_string(il), {H});
         f32(b + "ffn_norm.weight", l + "mlp_norm.weight", {H});
-        f32(b + "ffn_gate_inp.weight", l + "mlp.gate.weight", {H, E});
+        small(b + "ffn_gate_inp.weight", l + "mlp.gate.weight", {H, E});
         f32(b + "exp_probs_b.bias", l + "mlp.gate.bias", {E});
         experts(b + "ffn_gate_up_exps.weight", l + "mlp.experts.w13_weight", true);
         experts(b + "ffn_down_exps.weight", l + "mlp.experts.w2_weight", false);
@@ -399,9 +440,9 @@ std::unique_ptr<Gguf> load_official(const std::string & dir_s, bool nvfp4_as_mxf
             static const char * names[4][2] = {{"q", "attn"}, {"k", "k"}, {"v", "v"}, {"ffn", "mlp"}};
             for (const auto & n : names) {
                 const std::string gn = b + "loop_" + n[0] + "_ctrl_", sn = l + "controllers." + n[1] + ".";
-                f32(gn + "down.weight", sn + "down_weight", {2 * H, G});
-                f32(gn + "gain.weight", sn + "gain_weight", {G, H});
-                f32(gn + "forget.weight", sn + "forget_weight", {G, H});
+                small(gn + "down.weight", sn + "down_weight", {2 * H, G});
+                small(gn + "gain.weight", sn + "gain_weight", {G, H});
+                small(gn + "forget.weight", sn + "forget_weight", {G, H});
             }
             // the four message queries of core layer core0 + i: [q[2i], kv[2i], kv[2i+1], q[2i+1]]
             const StTensor & q = get("middle_cycle_cross_pass_queries");
@@ -418,6 +459,10 @@ std::unique_ptr<Gguf> load_official(const std::string & dir_s, bool nvfp4_as_mxf
     if (nvfp4_as_mxfp4) {
         std::fprintf(stderr, "official: NVFP4 experts requantised to MXFP4, SQNR of the added error %.2f dB\n",
                      10.0 * std::log10(mx_sig / std::max(mx_err, 1e-300)));
+    }
+    if (opt.dense_q8) {
+        std::fprintf(stderr, "official: BF16 attention and output requantised to Q8_0, SQNR of the added error %.2f dB\n",
+                     10.0 * std::log10(q8_sig / std::max(q8_err, 1e-300)));
     }
     for (size_t i = 0; i < tensors.size(); ++i) g->index_[tensors[i].name] = i;
     return g;

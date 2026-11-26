@@ -33,6 +33,7 @@ constexpr std::initializer_list<uint32_t> kQuant = {GGML_Q8_0, GGML_IQ4_NL, GGML
 constexpr std::initializer_list<uint32_t> kExpert = {GGML_Q8_0, GGML_IQ4_NL, INK_NVFP4, INK_MXFP8, INK_MXFP4};
 constexpr std::initializer_list<uint32_t> kTable = {GGML_Q8_0, GGML_BF16};
 constexpr std::initializer_list<uint32_t> kF32   = {GGML_F32};
+constexpr std::initializer_list<uint32_t> kSmall = {GGML_F32, GGML_BF16};   // the official file's BF16 kept as is
 
 } // namespace
 
@@ -49,9 +50,10 @@ std::vector<Visit> Model::schedule() {
     return v;
 }
 
-Model::Model(const std::string & path, bool nvfp4_as_mxfp4)
-    : gguf_(std::filesystem::is_directory(path) ? load_official(path, nvfp4_as_mxfp4) : std::make_unique<Gguf>(path)) {
-    INK_CHECK(!nvfp4_as_mxfp4 || std::filesystem::is_directory(path), "model: --nvfp4-as-mxfp4 needs the official checkpoint");
+Model::Model(const std::string & path, const OfficialOptions & o)
+    : gguf_(std::filesystem::is_directory(path) ? load_official(path, o) : std::make_unique<Gguf>(path)) {
+    INK_CHECK((!o.nvfp4_as_mxfp4 && !o.dense_q8) || std::filesystem::is_directory(path),
+              "model: --nvfp4-as-mxfp4 and --dense-q8 need the official checkpoint");
     const Gguf & g = *gguf_;
     const std::string a = "inkling2_loop.";
     INK_CHECK(g.str("general.architecture") == "inkling2_loop", "model: not an inkling2_loop file");
@@ -138,7 +140,7 @@ Model::Model(const std::string & path, bool nvfp4_as_mxfp4)
         }
         L.ffn_res_query = bind(g, blk(il, "ffn_res_query.weight"), {kEmbd}, kF32);
         L.ffn_norm      = bind(g, blk(il, "ffn_norm.weight"), {kEmbd}, kF32);
-        L.gate_inp      = bind(g, blk(il, "ffn_gate_inp.weight"), {kEmbd, kExperts}, kF32);
+        L.gate_inp      = bind(g, blk(il, "ffn_gate_inp.weight"), {kEmbd, kExperts}, kSmall);
         L.exp_probs_b   = bind_opt(g, blk(il, "exp_probs_b.bias"), {kExperts}, kF32);
         L.gate_up_exps  = bind(g, blk(il, "ffn_gate_up_exps.weight"), {kEmbd, 2 * kFf, kExperts}, kExpert);
         L.down_exps     = bind(g, blk(il, "ffn_down_exps.weight"), {kFf, kEmbd, kExperts}, kExpert);
@@ -148,9 +150,9 @@ Model::Model(const std::string & path, bool nvfp4_as_mxfp4)
             L.msg_query = bind(g, blk(il, "loop_msg_query.weight"), {kEmbd, kCtrl}, kF32);
             for (int c = 0; c < kCtrl; ++c) {
                 const std::string n = std::string("loop_") + names[c] + "_ctrl_";
-                L.ctrl_down[c]   = bind(g, blk(il, (n + "down.weight").c_str()), {2 * kEmbd, kGateRank}, kF32);
-                L.ctrl_gain[c]   = bind(g, blk(il, (n + "gain.weight").c_str()), {kGateRank, kEmbd}, kF32);
-                L.ctrl_forget[c] = bind(g, blk(il, (n + "forget.weight").c_str()), {kGateRank, kEmbd}, kF32);
+                L.ctrl_down[c]   = bind(g, blk(il, (n + "down.weight").c_str()), {2 * kEmbd, kGateRank}, kSmall);
+                L.ctrl_gain[c]   = bind(g, blk(il, (n + "gain.weight").c_str()), {kGateRank, kEmbd}, kSmall);
+                L.ctrl_forget[c] = bind(g, blk(il, (n + "forget.weight").c_str()), {kGateRank, kEmbd}, kSmall);
             }
         }
     }

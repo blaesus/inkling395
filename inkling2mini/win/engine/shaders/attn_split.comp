@@ -4,11 +4,14 @@
 // score m, sum of exp(s - m) l, and sum of exp(s - m) v, which attn_merge.comp combines with the zero sink.
 //   s_j = q.k_j / sqrt(d) + (rel_bias[dist_j] . r_h if dist_j < extent else 0) - sink_h
 // The keys (positions lo..pos, n of them) are cut into ranges of L = max(kMin, ceil(n / splits)); workgroups past
-// the last range return at once, so the grid can be sized for the longest context.
+// the last range return at once, so the grid can be sized for the longest context. A range is walked in chunks of
+// 64 keys with an online softmax: four threads a key for the scores (a quarter of the row each, so a K row is one
+// coalesced 256-byte read), the chunk's scores and weights in shared memory, then a thread a V element.
 //   a0 q [24][128]  a1 r [24][16]  a2 sinks [24]  a3 rel_bias [1024][16]  a4 K cache  a5 V cache
-//   a6 partials [24][splits][2 + 128]  a7 score scratch [24][u1]  a8 step
-//   u0 SWA window (0 = full)  u1 scratch stride  u2 heads per kv head (3)  u3 ring rows (0 = linear)  u4 splits
+//   a6 partials [24][splits][2 + 128]  a8 step
+//   u0 SWA window (0 = full)  u2 heads per kv head (3)  u3 ring rows (0 = linear)  u4 splits
 //   f0 kq scale
+#extension GL_KHR_shader_subgroup_clustered : require
 #include "common.glsl"
 #include "attn_split.glsl"
 
@@ -19,32 +22,16 @@ const uint KVW = 1024u;
 const uint EXTENT = 1024u;
 const uint NREL = 16u;
 const uint HPG = 3u;
+const uint CH = 64u;          // keys a chunk
+const float NEG = -1e30;
 
 shared vec4 qsh[HPG][D / 4u];
 shared float rsh[HPG][NREL];
 shared float sinksh[HPG];
-shared vec3 red3[64];
+shared float S[HPG][CH];      // a chunk's scores, then its weights exp(s - m)
+shared float redm[16];
+shared float reds[16];
 shared float osum[2][HPG][D];
-
-vec3 reduce_max3(vec3 v) {
-    v = vec3(subgroupMax(v.x), subgroupMax(v.y), subgroupMax(v.z));
-    if (subgroupElect()) red3[gl_SubgroupID] = v;
-    barrier();
-    vec3 m = red3[0];
-    for (uint k = 1; k < gl_NumSubgroups; ++k) m = max(m, red3[k]);
-    barrier();
-    return m;
-}
-
-vec3 reduce_sum3(vec3 v) {
-    v = vec3(subgroupAdd(v.x), subgroupAdd(v.y), subgroupAdd(v.z));
-    if (subgroupElect()) red3[gl_SubgroupID] = v;
-    barrier();
-    vec3 m = vec3(0.0);
-    for (uint k = 0; k < gl_NumSubgroups; ++k) m += red3[k];
-    barrier();
-    return m;
-}
 
 void main() {
     const uint g = gl_WorkGroupID.x;
@@ -65,58 +52,70 @@ void main() {
     barrier();
 
     H16V4 kc = H16V4(pc.a[4]);
+    H16 vc = H16(pc.a[5]);
     F32 rb = F32(pc.a[3]);
-    const uint stride = pc.u[1];
-    F32C sc = F32C(pc.a[7] + uint64_t(h0) * stride * 4ul);
     const float scale = pc.f[0];
-    vec3 mx = vec3(-1e30);
-    for (uint j = j0 + tid; j < j1; j += 256u) {
-        const uint p = lo + j;
-        const uint row = pc.u[3] != 0u ? p % pc.u[3] : p;
-        const uint base = (row * KVW + g * D) / 4u;
-        vec3 d3 = vec3(0.0);
-        for (uint k = 0; k < D / 4u; ++k) {
-            const vec4 kv = vec4(kc.v[base + k]);
-            d3 += vec3(dot(kv, qsh[0][k]), dot(kv, qsh[1][k]), dot(kv, qsh[2][k]));
-        }
-        const uint dist = pos - p;
-        vec3 b = vec3(0.0);
-        if (dist < EXTENT) {
-            for (uint k = 0; k < NREL; ++k) {
-                const float w = rb.v[dist * NREL + k];
-                b += w * vec3(rsh[0][k], rsh[1][k], rsh[2][k]);
+    const uint ring = pc.u[3];
+    const uint kq = tid >> 2, qq = tid & 3u;          // scores: key, quarter of the row
+    const uint hk = tid >> 6, kk = tid & (CH - 1u);   // weights: head (3 = idle), key
+    const uint i = tid & (D - 1u), half_ = tid >> 7;  // values: element, which half of the keys
+    const uint per = max(1u, CH / gl_SubgroupSize);   // subgroups a head in the weights step
+
+    vec3 m = vec3(NEG), l = vec3(0.0), o = vec3(0.0);
+    for (uint c = j0; c < j1; c += CH) {
+        const uint j = c + kq;
+        vec3 part3 = vec3(0.0);
+        if (j < j1) {
+            const uint p = lo + j;
+            const uint row = ring != 0u ? p % ring : p;
+            const uint base = (row * KVW + g * D) / 4u + qq * 8u;
+            vec3 d3 = vec3(0.0);
+            for (uint k = 0; k < 8u; ++k) {
+                const vec4 kv = vec4(kc.v[base + k]);
+                const uint qk = qq * 8u + k;
+                d3 += vec3(dot(kv, qsh[0][qk]), dot(kv, qsh[1][qk]), dot(kv, qsh[2][qk]));
+            }
+            part3 = d3 * scale;
+            const uint dist = pos - p;
+            if (dist < EXTENT) {
+                for (uint k = 0; k < 4u; ++k) {
+                    const uint rk = qq * 4u + k;
+                    part3 += rb.v[dist * NREL + rk] * vec3(rsh[0][rk], rsh[1][rk], rsh[2][rk]);
+                }
             }
         }
-        const vec3 sv = d3 * scale + b - vec3(sinksh[0], sinksh[1], sinksh[2]);
-        sc.v[j] = sv.x;
-        sc.v[stride + j] = sv.y;
-        sc.v[2u * stride + j] = sv.z;
-        mx = max(mx, sv);
+        part3 = subgroupClusteredAdd(part3, 4u);
+        if (qq == 0u) {
+            const vec3 sv = j < j1 ? part3 - vec3(sinksh[0], sinksh[1], sinksh[2]) : vec3(NEG);
+            S[0][kq] = sv.x; S[1][kq] = sv.y; S[2][kq] = sv.z;
+        }
+        barrier();
+        const float sk = hk < HPG ? S[hk][kk] : NEG;
+        const float smax = subgroupMax(sk);
+        if (subgroupElect()) redm[gl_SubgroupID] = smax;
+        barrier();
+        vec3 mn = m;
+        for (uint h = 0; h < HPG; ++h) for (uint e = 0; e < per; ++e) mn[h] = max(mn[h], redm[h * per + e]);
+        float pk = 0.0;
+        if (hk < HPG) { pk = exp(sk - mn[hk]); S[hk][kk] = pk; }
+        const float psum = subgroupAdd(pk);
+        if (subgroupElect()) reds[gl_SubgroupID] = psum;
+        barrier();
+        vec3 cs = vec3(0.0);
+        for (uint h = 0; h < HPG; ++h) for (uint e = 0; e < per; ++e) cs[h] += reds[h * per + e];
+        const vec3 alpha = exp(m - mn);
+        l = l * alpha + cs;
+        o *= alpha;
+        m = mn;
+        const uint cn = min(CH, j1 - c);
+        for (uint k = half_; k < cn; k += 2u) {
+            const uint p = lo + c + k;
+            const uint row = ring != 0u ? p % ring : p;
+            o += float(vc.v[row * KVW + g * D + i]) * vec3(S[0][k], S[1][k], S[2][k]);
+        }
+        barrier();   // S, redm, reds are rewritten by the next chunk
     }
-    mx = reduce_max3(mx);
 
-    vec3 sum = vec3(0.0);
-    for (uint j = j0 + tid; j < j1; j += 256u) {
-        const vec3 e = exp(vec3(sc.v[j], sc.v[stride + j], sc.v[2u * stride + j]) - mx);
-        sc.v[j] = e.x;
-        sc.v[stride + j] = e.y;
-        sc.v[2u * stride + j] = e.z;
-        sum += e;
-    }
-    sum = reduce_sum3(sum);
-    memoryBarrierBuffer();
-    barrier();
-
-    H16 vc = H16(pc.a[5]);
-    const uint i = tid & (D - 1u);
-    const uint half_ = tid >> 7;
-    vec3 o = vec3(0.0);
-    for (uint j = j0 + half_; j < j1; j += 2u) {
-        const uint p = lo + j;
-        const uint row = pc.u[3] != 0u ? p % pc.u[3] : p;
-        const float v = float(vc.v[row * KVW + g * D + i]);
-        o += v * vec3(sc.v[j], sc.v[stride + j], sc.v[2u * stride + j]);
-    }
     osum[half_][0][i] = o.x;
     osum[half_][1][i] = o.y;
     osum[half_][2][i] = o.z;
@@ -129,7 +128,7 @@ void main() {
     }
     if (tid < HPG) {
         const uint b = ((h0 + tid) * splits + s) * (2u + D);
-        part.v[b] = mx[tid];
-        part.v[b + 1u] = sum[tid];
+        part.v[b] = m[tid];
+        part.v[b + 1u] = l[tid];
     }
 }

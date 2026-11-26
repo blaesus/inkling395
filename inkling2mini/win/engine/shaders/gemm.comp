@@ -4,7 +4,7 @@
 // Dense (a4 = 0): the columns are the chunk's tokens 0..n-1 (n from the prompt step).
 // Experts (a4 != 0): workgroup z is expert e; its columns are the list entries offs[e]..offs[e+1]-1, each entry
 //   t * 8 + k; X row = entry / 8 (u4 = 0) or entry (u4 = 1), Y row = entry.
-// FMT as gemv: 0 f32, 1 Q8_0 (int8 quants, f16 scales), 2 IQ4_NL (nibble bytes, f16 scales).
+// FMT as gemv: 0 f32, 1 Q8_0 (int8 quants, f16 scales), 2 IQ4_NL (nibble bytes, f16 scales), 3 BF16 rows.
 //   a0 quants  a1 scales  a2 X  a3 Y  a4 offs  a5 list  a6 quant bytes per expert  a7 scale bytes per expert  a8 pstep
 //   u0 n_in  u1 n_out  u2 X row stride (floats)  u3 Y row stride (floats)  u4 X row select
 #include "common.glsl"
@@ -83,6 +83,13 @@ void main() {
                 const vec4 a = vec4(unpack8(int(q.v[0]))), b = vec4(unpack8(int(q.v[1])));
                 w8[0] = d * a.x; w8[1] = d * a.y; w8[2] = d * a.z; w8[3] = d * a.w;
                 w8[4] = d * b.x; w8[5] = d * b.y; w8[6] = d * b.z; w8[7] = d * b.w;
+            } else if (FMT == 3) {
+                U32 q = U32(qbase + (uint64_t(wr) * n_in + kb * 32u + part * 8u) * 2ul);
+                for (uint i = 0; i < 4u; ++i) {
+                    const uint w = q.v[i];
+                    w8[2u * i] = bf16_lo(w);
+                    w8[2u * i + 1u] = bf16_hi(w);
+                }
             } else {
                 U32 q = U32(qbase + uint64_t(wr) * nb * 16ul + kb * 16u + (part & 1u) * 8u);
                 const float d = float(H16(sbase).v[wr * nb + kb]);
