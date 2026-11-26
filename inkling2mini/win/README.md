@@ -13,14 +13,14 @@ iGPU, running Windows 11 natively, with Vulkan compute and no ROCm. Started 2026
   49) is a near-tie llama.cpp breaks at a 0.002-nat margin ([experiments](docs/experiments.md)).
 - **Speed** on mss1:
 
-  | | this engine | llama.cpp b12774 Vulkan¹ | llama.cpp b12774 CPU |
+  | | this engine | llama.cpp b12774 Vulkan | llama.cpp b12774 CPU |
   |---|---|---|---|
-  | decode, short context | **38.8 tok/s** | 31.5 tok/s | 10.3 tok/s |
-  | decode at ~3k context | **27.3 tok/s** | | 11.2 tok/s |
-  | prompt, 2,955 tokens | **435 tok/s** (batched, 512-token chunks) | ~355 tok/s (pp2048) | 71.6 tok/s |
+  | decode, short context | **38.0 tok/s** | 34.2 tok/s | 10.3 tok/s |
+  | decode at ~3k context | 25 tok/s | | 11.2 tok/s |
+  | prompt, 2,955 tokens | 485 tok/s (batched, 512-token chunks) | **487 tok/s** (pp2048) | 71.6 tok/s |
 
-  ¹ Only with `GGML_VK_DISABLE_COOPMAT=1`. Otherwise it crashes on mss1, because AMD's driver fails creating llama.cpp's
-  cooperative-matrix matmul pipelines for f32, f16 and q8_0 weights ([E15–E19](docs/experiments.md)). The decode floor
+  On AMD's driver 26.11.2 (2026-11-26). The older driver, 24.20.79.01, crashed llama.cpp's Vulkan matmuls
+  ([E15–E22](docs/experiments.md)). The decode floor
   from the bytes is ~16 ms (~64 tok/s); at short context this engine is at 25.8 ms a token. `--profile` prints where
   the GPU time goes, per kernel group ([E11](docs/experiments.md)).
 - **Not yet** ([milestones](DESIGN.md#milestones)): decode and prompt tuning (M4), the official NVFP4 checkpoint

@@ -23,7 +23,7 @@ experiments land, and the revision is recorded here.
 | Bytes a decode token | ≈ 4.0 GB ([model.md](docs/model.md#bytes-a-token)), so a ~16 ms floor (~64 tok/s) at 256 GB/s peak |
 | KV a position | f16, 4 KB per visit: 8 full-attention visits grow with context, 40 SWA visits are capped at 1,024 positions |
 | Allocation limit | 2 GiB per allocation and per buffer (`maxMemoryAllocationSize`), so weights are uploaded in 1 GiB chunks |
-| Published bar | none for this box. llama.cpp b12774 on it: CPU 10.3 tok/s decode, 71.6 tok/s prompt at 3k; Vulkan with `GGML_VK_DISABLE_COOPMAT=1` 31.5 tok/s decode, ~355 tok/s prompt at 2k (it crashes without that switch) |
+| Published bar | none for this box. llama.cpp b12774 on it: CPU 10.3 tok/s decode, 71.6 tok/s prompt at 3k; Vulkan (driver 26.11.2) 34.2 tok/s decode, 487 tok/s prompt at 2k |
 
 ## Decisions
 
@@ -63,7 +63,7 @@ experiments land, and the revision is recorded here.
 | M0 | GGUF reader, model binding, CPU reference; greedy-identical to llama.cpp | **done** 2026-11-26 |
 | M1 | GPU engine, decode path, the CPU reference's numbers to 1e-4 | **done** 2026-11-26: 3e-5, 38.8 tok/s |
 | M2 | Long context: past the 1,024 window and extent, greedy-identical to llama.cpp | **done** 2026-11-26 at 2,955 tokens |
-| M3 | Batched prompt processing (GEMM over a chunk of tokens, chunked attention), target ≥ 500 tok/s | **done** 2026-11-26 at **435 tok/s** (2,955 tokens), greedy-identical to llama.cpp; the last 15% to target moves to M4 |
+| M3 | Batched prompt processing (GEMM over a chunk of tokens, chunked attention), target ≥ 500 tok/s | **done** 2026-11-26 at **435 tok/s** (2,955 tokens), greedy-identical to llama.cpp; the last 15% to target moves to M4. 485 tok/s on driver 26.11.2 (E22) |
 | M4 | Decode toward the floor: fewer barriers, fused small ops, split-K attention for long contexts (30% of a token at 1.5k); prompt GEMM occupancy and GQA-shared prompt attention | |
 | M4b | The official NVFP4 checkpoint (safetensors, FP4 E2M1 + FP8 scales) beside the GGUF, both profiled | |
 | M5 | Tokenizer (the `inkling2` pre-tokenizer and BPE merges) and the chat template, in the engine | |
@@ -80,9 +80,8 @@ experiments land, and the revision is recorded here.
   on CPU. At 2,955 tokens the two agree on every greedy token, but their top-5 log-probabilities differ by 0.28 nats on
   average. The BF16 checkpoint through transformers would settle how much of that is llama.cpp's, but it needs
   52 GB and a torch stack that isn't installed.
-- **AMD's driver (24.20.79.01) crashes building some cooperative-matrix pipelines.** It killed this engine's build
-  with vector shared arrays (E13), and it kills llama.cpp's f32/f16/q8_0 `mul_mm` (E18), which is why llama.cpp's
-  Vulkan build runs here only with `GGML_VK_DISABLE_COOPMAT=1`. Keep `gemm_cm` on scalar shared arrays, and retest
-  both after a driver update.
+- **AMD's driver and cooperative matrices.** 24.20.79.01 crashed building some cooperative-matrix pipelines: this
+  engine's with vector shared arrays (E13), and llama.cpp's f32/f16/q8_0 `mul_mm` (E18). 26.11.2 fixes llama.cpp's
+  (E20). E13's vector arrays are untested on it; until they are, `gemm_cm` keeps scalar shared arrays.
 - **Shared memory with WSL.** The WSL VM may take up to 96 GB of the 128. With it full, Windows keeps about 30 GiB,
   enough for the 17.6 GB of weights but not much more.
