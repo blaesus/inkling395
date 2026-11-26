@@ -58,10 +58,10 @@ std::vector<uint32_t> read_spv(const std::string & path) {
 }
 
 // a weight on the GPU: quants (or f32 rows) and, for quantised types, the f16 scales
-// prompt chunks: up to kChunk tokens a submit. SWA caches are rings of kRing rows, so that a chunk's own keys
-// never overwrite ones its earliest query still needs (window + chunk - 1 positions are live at once).
+// prompt chunks: up to kChunk tokens a submit. SWA caches are rings of kWindow + kChunk rows, so that a chunk's own
+// keys never overwrite ones its earliest query still needs (window + chunk - 1 positions are live at once), plus
+// the positions a caller may want to rewind over (Engine's rewind)
 constexpr int kChunk = 512;
-constexpr int kRing = kWindow + kChunk;
 // decode attention: key ranges a kv head (attn_split.comp), up to 8 x 256 workgroups (attn_merge takes <= 256)
 constexpr int kAttnSplits = 256;
 constexpr uint32_t kBatchFrom = 4;
@@ -95,6 +95,7 @@ inline const char * fmt_name(uint32_t type) {
 struct Engine::Impl {
     const Model & m;
     int max_ctx;
+    int ring = kWindow + kChunk;      // rows of an SWA ring
 
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -262,7 +263,8 @@ struct Engine::Impl {
         }
     }
 
-    Impl(const Model & model, int ctx, bool prof_, const std::string & dp) : m(model), max_ctx(ctx), draft_path(dp), profile(prof_) {}
+    Impl(const Model & model, int ctx, bool prof_, const std::string & dp, int rewind)
+        : m(model), max_ctx(ctx), ring(kWindow + kChunk + rewind), draft_path(dp), profile(prof_) {}
 
     // ---------------------------------------------------------------- Vulkan setup
 
@@ -620,7 +622,7 @@ struct Engine::Impl {
         conv_addr = alloc(arena_act, conv_bytes, &host);
         std::memset(host, 0, conv_bytes);
         for (const Visit & v : Model::schedule()) {
-            const size_t rows = m.layers[v.layer].swa ? size_t(kRing) : size_t(max_ctx);
+            const size_t rows = m.layers[v.layer].swa ? size_t(ring) : size_t(max_ctx);
             kc[v.slot] = alloc(arena_kv, rows * kKvDim * 2);
             vc[v.slot] = alloc(arena_kv, rows * kKvDim * 2);
         }
@@ -833,7 +835,7 @@ struct Engine::Impl {
         {
             Push p;
             p.a[0] = k; p.a[1] = v; p.a[2] = kc[slot]; p.a[3] = vc[slot]; p.a[4] = step_addr;
-            p.u[0] = kKvDim; p.u[1] = swa ? kRing : 0;
+            p.u[0] = kKvDim; p.u[1] = swa ? ring : 0;
             dispatch("kvstore", p, kKvDim / 256);
         }
         barrier();
@@ -843,7 +845,7 @@ struct Engine::Impl {
             p.a[0] = q; p.a[1] = r; p.a[2] = sinks; p.a[3] = G.rel_bias.q; p.a[4] = kc[slot]; p.a[5] = vc[slot];
             p.a[6] = attn_part; p.a[7] = scratch; p.a[8] = step_addr;
             p.u[0] = swa ? kWindow : 0; p.u[1] = uint32_t(max_ctx); p.u[2] = kHeads / kHeadsKv;
-            p.u[3] = swa ? kRing : 0; p.u[4] = kAttnSplits;
+            p.u[3] = swa ? ring : 0; p.u[4] = kAttnSplits;
             p.f[0] = 1.0f / std::sqrt(float(kHeadDim));
             dispatch("attn_split", p, kHeadsKv, kAttnSplits);
         }
@@ -1196,7 +1198,7 @@ struct Engine::Impl {
         {
             Push p;
             p.a[0] = k; p.a[1] = v; p.a[2] = kc[slot]; p.a[3] = vc[slot];
-            p.u[0] = kKvDim; p.u[1] = swa ? kRing : 0;
+            p.u[0] = kKvDim; p.u[1] = swa ? ring : 0;
             p_chunk(6, p, uint32_t(T) * kKvDim);
         }
         barrier();
@@ -1205,7 +1207,7 @@ struct Engine::Impl {
             Push p;
             p.a[0] = q; p.a[1] = r; p.a[2] = sinks; p.a[3] = G.rel_bias.q; p.a[4] = kc[slot]; p.a[5] = vc[slot];
             p.a[6] = v_attn_part; p.a[9] = pstep_addr;
-            p.u[0] = swa ? kWindow : 0; p.u[2] = kHeads / kHeadsKv; p.u[3] = swa ? kRing : 0; p.u[4] = kAttnSplits;
+            p.u[0] = swa ? kWindow : 0; p.u[2] = kHeads / kHeadsKv; p.u[3] = swa ? ring : 0; p.u[4] = kAttnSplits;
             p.u[5] = 1;
             p.f[0] = 1.0f / std::sqrt(float(kHeadDim));
             dispatch("attn_split", p, uint32_t(kVerify) * kHeadsKv, kAttnSplits);
@@ -1218,7 +1220,7 @@ struct Engine::Impl {
             Push p;
             p.a[0] = q; p.a[1] = r; p.a[2] = sinks; p.a[3] = G.rel_bias.q; p.a[4] = kc[slot]; p.a[5] = vc[slot];
             p.a[6] = attn_raw; p.a[8] = pstep_addr;
-            p.u[0] = swa ? kWindow : 0; p.u[1] = swa ? kRing : 0; p.u[2] = kHeads / kHeadsKv;
+            p.u[0] = swa ? kWindow : 0; p.u[1] = swa ? ring : 0; p.u[2] = kHeads / kHeadsKv;
             p.f[0] = 1.0f / std::sqrt(float(kHeadDim));
             dispatch("pattn", p, uint32_t((T_rec + 15) / 16), kHeads);
         }
@@ -1927,6 +1929,23 @@ struct Engine::Impl {
         std::fprintf(stderr, "engine: recorded %zu traced intermediates; KV for %d positions\n", traces.size(), max_ctx);
     }
 
+    void snapshot(Engine::Snapshot & sn) {
+        INK_CHECK(!in_flight && v_n == 0, "engine: snapshot while a step or verify is open");
+        sn.pos = pos;
+        const uint8_t * h = host_of(conv_addr);
+        sn.conv.assign(h, h + conv_bytes);
+    }
+    // the windowed layers' rings still hold the positions a rewind to sn.pos needs
+    bool can_restore(const Engine::Snapshot & sn) const {
+        return sn.pos <= pos && pos - sn.pos <= ring - kWindow && sn.conv.size() == conv_bytes;
+    }
+    void restore(const Engine::Snapshot & sn) {
+        INK_CHECK(!in_flight && v_n == 0, "engine: restore while a step or verify is open");
+        INK_CHECK(can_restore(sn), "engine: snapshot too old to restore");
+        std::memcpy(const_cast<uint8_t *>(host_of(conv_addr)), sn.conv.data(), conv_bytes);
+        pos = sn.pos;
+    }
+
     void reset() {
         pos = 0;
         // the conv state lives in host-visible memory: zero it from the host between steps
@@ -2007,8 +2026,14 @@ struct Engine::Impl {
     }
 };
 
-Engine::Engine(const Model & m, int max_ctx, bool profile, const std::string & draft)
-    : impl_(std::make_unique<Impl>(m, max_ctx, profile, draft)) { impl_->init(); }
+Engine::Engine(const Model & m, int max_ctx, bool profile, const std::string & draft, int rewind)
+    : impl_(std::make_unique<Impl>(m, max_ctx, profile, draft, rewind)) { impl_->init(); }
+int Engine::position() const { return impl_->pos; }
+int Engine::max_context() const { return impl_->max_ctx; }
+bool Engine::has_draft() const { return impl_->has_draft; }
+void Engine::snapshot(Snapshot & s) { impl_->snapshot(s); }
+bool Engine::can_restore(const Snapshot & s) const { return impl_->can_restore(s); }
+void Engine::restore(const Snapshot & s) { impl_->restore(s); }
 void Engine::draft(int anchor, int width, std::vector<int> & drafts) { impl_->draft(anchor, width, drafts); }
 void Engine::draft_hidden(std::vector<float> & h) {
     const float * p = reinterpret_cast<const float *>(impl_->host_any(impl_->d_dbg_h));

@@ -12,7 +12,19 @@ class Engine {
 public:
     // profile: GPU timestamps at every stage, summed per kernel group; report() prints them
     // draft: the official drafter's weights (mtp.safetensors), to run it on the GPU (draft())
-    Engine(const Model & m, int max_ctx, bool profile = false, const std::string & draft = "");
+    // rewind: positions beyond the window that the windowed layers' rings keep, so that restore can go back
+    // that far (each costs 160 KB)
+    Engine(const Model & m, int max_ctx, bool profile = false, const std::string & draft = "", int rewind = 0);
+    int position() const;      // the next position
+    int max_context() const;
+    bool has_draft() const;
+    // the state beside the KV caches (the convolution histories, 3.8 MB) at the current position. Restoring one
+    // goes back to its position, the KV past it dropped, as long as the windowed rings still hold what it needs
+    // (can_restore: no more than kChunk + rewind positions back).
+    struct Snapshot { int pos = -1; std::vector<uint8_t> conv; };
+    void snapshot(Snapshot & s);
+    bool can_restore(const Snapshot & s) const;
+    void restore(const Snapshot & s);
     void report();
     ~Engine();
     void reset();

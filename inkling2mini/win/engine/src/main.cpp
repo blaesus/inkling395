@@ -4,6 +4,7 @@
 //   inkling --model M.gguf --check --tokens 1,2,3 [--n 4]      GPU against the CPU reference, op by op
 //   inkling --model M.gguf --check-prefill --tokens-file F [--n 8]   batched prefill against one token at a time
 //   inkling --model DIR --spec DIR/mtp.safetensors ...         speculative decoding with the official drafter
+//   inkling --model DIR --serve [--spec ...] [--ctx N] [--rewind N]   the engine behind front/inkfront.py (serve.cpp)
 //
 // The GPU backend runs the prompt in batched chunks; --serial runs it one token at a time instead.
 // --model takes a GGUF file or the official checkpoint's directory; --nvfp4-as-mxfp4 (official only) requantises
@@ -17,6 +18,7 @@
 #include "draft.h"
 #include "engine.h"
 #include "model.h"
+#include "serve.h"
 #include "vocab.h"
 
 #include <cmath>
@@ -38,7 +40,8 @@ struct Args {
     int spec_width = 4;     // --spec-width W: tokens a verify pass takes (the anchor and W - 1 drafts), 2 to 8
     bool draft_cpu = false; // --draft-cpu: the drafter on the CPU (draft.cpp, the reference) instead of the GPU
     bool draft_compare = false;   // --draft-compare: both drafters; the GPU's drafts are used, the CPU's compared
-    bool check = false, check_prefill = false, quiet = false, serial = false, profile = false;
+    bool check = false, check_prefill = false, quiet = false, serial = false, profile = false, serve = false;
+    int rewind = 7680;      // --rewind N (--serve): positions a conversation can go back past the window
     OfficialOptions off;    // --nvfp4-as-mxfp4, --dense-q8 (gguf.h)
 };
 
@@ -71,6 +74,8 @@ Args parse(int argc, char ** argv) {
         else if (k == "--dense-q8") a.off.dense_q8 = true;
         else if (k == "--profile") a.profile = true;
         else if (k == "--quiet") a.quiet = true;
+        else if (k == "--serve") a.serve = true;
+        else if (k == "--rewind") a.rewind = std::stoi(next());
         else fail("unknown argument " + k);
     }
     INK_CHECK(!a.model.empty(), "--model is required");
@@ -458,10 +463,18 @@ int main(int argc, char ** argv) {
             ss << f.rdbuf();
             prompt = parse_tokens(ss.str());
         }
-        INK_CHECK(!prompt.empty(), "no prompt tokens (--tokens or --tokens-file)");
+        INK_CHECK(a.serve || !prompt.empty(), "no prompt tokens (--tokens or --tokens-file)");
 
         double t0 = now_s();
         Model m(a.model, a.off);
+        if (a.serve) {
+            ServeOptions o;
+            o.ctx = a.ctx;
+            o.draft = a.spec;
+            o.width = a.spec_width;
+            o.rewind = a.rewind;
+            return run_serve(m, o);
+        }
         Vocab vocab(m.file());
         std::fprintf(stderr, "model mapped in %.2f s, %zu tensors\n", now_s() - t0, m.file().tensors().size());
 

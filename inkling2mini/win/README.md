@@ -37,7 +37,8 @@ iGPU, running Windows 11 natively, with Vulkan compute and no ROCm. Started 2026
   from the bytes is ~16 ms (~64 tok/s); at short context this engine is at 25.8 ms a token. `--profile` prints where
   the GPU time goes, per kernel group ([E11](docs/experiments.md)).
 - **Not yet** ([milestones](DESIGN.md#milestones)): decode and prompt tuning (M4), the tokenizer and chat template
-  (M5: prompts come in as token ids), and a server (M6). There is no vision.
+  (M5: the engine takes token ids; the front tokenizes). There is no vision.
+- **Served** (M6): `front/inkfront.py`, an OpenAI-compatible API in front of `inkling --serve` ([below](#the-server)).
 
 ## How to use
 
@@ -59,6 +60,32 @@ build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --dense-q8 ...
 build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --dense-q8 --spec C:\Users\andys\models\inkling-2-mini-tm\mtp.safetensors ...   rem speculative (E41; --spec-width, --draft-cpu, --draft-compare)
 ```
 
+### The server
+
+`inkling --serve` keeps the model loaded and takes requests as JSON lines of token ids on stdin
+(`engine/src/serve.cpp`). `front/inkfront.py` puts an OpenAI-compatible API in front of it: it starts the
+engine, owns the tokenizer and chat template (the checkpoint's own files), the API key and HTTP.
+
+```bat
+python -m venv venv && venv\Scripts\python -m pip install -r front\requirements.txt
+venv\Scripts\python front\inkfront.py --engine build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm ^
+    --spec C:\Users\andys\models\inkling-2-mini-tm\mtp.safetensors --ctx 131072 --port 8395 --key-file api-key
+venv\Scripts\python front\smoke.py --url http://127.0.0.1:8395 --key-file api-key       rem models, key, thinking, tools, streaming
+```
+
+- `POST /v1/chat/completions`: `stream`, `tools`, `reasoning_effort` (`none` … `max`, or
+  `chat_template_kwargs.thinking: false`; reasoning comes back in `reasoning_content`), `temperature` (default the
+  model's 1.0; 0 is greedy), `top_p`, `top_k`, `seed`, `stop`, `max_tokens`. `GET /v1/models`, `GET /health`.
+- One request at a time. The last conversation stays cached: a request sharing a prefix with it rewinds to the
+  latest snapshot inside the prefix (every 512 prompt positions, one before the prompt's end, every 256 generated
+  tokens), up to ~8,200 positions back (`--rewind`, each 160 KB of ring), and runs only the rest.
+- With the drafter, decoding is speculative: greedy exactly as plain decode, and at temperature > 0 exact
+  speculative sampling (a draft d is kept with probability p(d), else the token is drawn from p without d).
+- It listens on the addresses given (`--host`, default `127.0.0.1`) and refuses a wildcard. Logs carry sizes and
+  timings, never content.
+- On mss1 it runs from `%USERPROFILE%\inkfront` as the scheduled task `inkfront` (`front/run.cmd`); after a build,
+  `powershell -ExecutionPolicy Bypass -File front\restart.ps1` reinstalls and restarts it.
+
 Needs the Vulkan SDK (glslc; `C:\VulkanSDK\1.4.363.1`), LLVM clang++ and VS Build Tools 2022, all installed on mss1.
 From the Mac, `tools/sync.sh build.cmd` copies this tree to mss1 and builds it there. scp doesn't work to mss1,
 so the copy goes as a tar over ssh.
@@ -77,8 +104,9 @@ python -I ref\compare.py out.json build\llama.json
 | [DESIGN.md](DESIGN.md) | target, budgets, decisions, milestones, risks |
 | [docs/model.md](docs/model.md) | the model's math as this engine computes it, the weight formats and the byte budget |
 | [docs/experiments.md](docs/experiments.md) | every run, failures included |
-| `engine/src/` | `gguf` (reader over a memory map), `official` (the safetensors checkpoint, imported as GGUF; `json.h`), `model` (shapes, binding, the 48-visit schedule), `cpu_ref`, `engine` (Vulkan host: decode, prompt chunks, the verify pass, the GPU drafter), `draft` (the drafter's file and its CPU reference), `vocab` (decoding), `main` (CLI) |
+| `engine/src/` | `gguf` (reader over a memory map), `official` (the safetensors checkpoint, imported as GGUF; `json.h`), `model` (shapes, binding, the 48-visit schedule), `cpu_ref`, `engine` (Vulkan host: decode, prompt chunks, the verify pass, the GPU drafter), `draft` (the drafter's file and its CPU reference), `serve` (`--serve`, the engine behind the front), `vocab` (decoding), `main` (CLI) |
 | `engine/shaders/` | the compute kernels (GLSL → SPIR-V). Decode: `gemv` (f32 / Q8_0 / IQ4_NL, expert-indexed), `attn_split` + `attn_merge` (split along the keys), `conv`, `mix`, `topk`, `rmsnorm`, `headnorm`, `kvstore`, `embed`, `ew`. Prompt chunks: `gemm_cm` (quantised, matrix units), `gemm` (f32), `pattn`, `prow` and `pchunk` (per-row and per-element ops). Verify: `gemv` and `attn_split` in their row modes, `argmax`. Drafter: `draft` |
+| `front/` | `inkfront.py` (the OpenAI-compatible front-end), `smoke.py` (its checks), `install.cmd`, `run.cmd`, `restart.ps1` (mss1's deployment) |
 | `ref/` | `llama_ref.py`, `compare.py`, `make_text.py` |
 | `tools/` | `gguf_dump.py` (header and tensor table, stdlib only), `sync.sh` |
 
