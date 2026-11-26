@@ -1,0 +1,158 @@
+#version 460
+// The prompt GEMM on the matrix units: Y[col][row] = W_e[row] . X[xrow(col)], as gemm.comp (same push block and
+// column rules), for quantised weights. A workgroup computes 128 rows x 64 columns. Each step of 32 along K, the
+// weights are dequantised to f16 and the activations converted to f16 in shared memory. Then 8 subgroups of 32
+// (required subgroup size) each multiply a 32 x 32 piece with 16x16x16 cooperative matrices, accumulating in f32.
+// FMT 1 Q8_0 (int8 quants, f16 scales), 2 IQ4_NL (nibble bytes, f16 scales).
+//   a0 quants  a1 scales  a2 X  a3 Y  a4 offs  a5 list  a6 quant bytes per expert  a7 scale bytes per expert  a8 pstep
+//   u0 n_in  u1 n_out  u2 X row stride (floats)  u3 Y row stride (floats)  u4 X row select
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "common.glsl"
+#include "pstep.glsl"
+
+layout(constant_id = 0) const uint FMT = 1;
+layout(local_size_x = 256) in;
+
+const uint BM = 128u, BN = 64u, BK = 32u;
+const uint NONE = 0xffffffffu;
+
+// scalar arrays: AMD's driver (24.20.79.01) fails to build the pipeline when coopMatLoad reads a vector array
+shared float16_t Ws[BM * BK];      // [m][k]
+shared float16_t Xs[BN * BK];      // [n][k]
+shared float Cs[8u * 256u];        // a 16 x 16 staging tile a subgroup, column-major
+shared uint xrow[BN];
+shared uint yrow[BN];
+shared float lut[16];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.x * BM;
+    const uint c0 = gl_WorkGroupID.y * BN;
+    const uint n_in = pc.u[0];
+    const uint n_out = pc.u[1];
+    const bool experts = pc.a[4] != 0;
+    const uint e = experts ? gl_WorkGroupID.z : 0u;
+
+    uint base = 0u, count;
+    if (experts) {
+        U32 offs = U32(pc.a[4]);
+        base = offs.v[e];
+        count = offs.v[e + 1u] - base;
+    } else {
+        count = PStep(pc.a[8]).n;
+    }
+    if (c0 >= count) return;            // uniform across the workgroup
+
+    if (tid < BN) {
+        const uint c = c0 + tid;
+        if (c < count) {
+            const uint entry = experts ? U32(pc.a[5]).v[base + c] : c;
+            xrow[tid] = (experts && pc.u[4] == 0u) ? entry / 8u : entry;
+            yrow[tid] = entry;
+        } else {
+            xrow[tid] = NONE;
+            yrow[tid] = NONE;
+        }
+    }
+    if (FMT == 2 && tid < 16u) {
+        const float kv[16] = float[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+        lut[tid] = kv[tid];
+    }
+    barrier();
+
+    const uint64_t qbase = pc.a[0] + uint64_t(e) * pc.a[6];
+    const uint64_t sbase = pc.a[1] + uint64_t(e) * pc.a[7];
+    const uint nb = n_in / 32u;
+    // weight loads: a thread a row half (16 elements); activation loads: a thread 8 elements of a column
+    const uint wl = tid >> 1, wh = tid & 1u;
+    const uint wr = row0 + wl;
+    const uint xl = tid >> 2, xp = tid & 3u;
+    const uint xr = xrow[xl];
+
+    const uint sg = gl_SubgroupID;      // 0..7
+    const uint sm = (sg & 3u) * 32u;    // this subgroup's rows in the tile
+    const uint sn = (sg >> 2) * 32u;    // and columns
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c01 = c00, c10 = c00, c11 = c00;
+
+    // the raw inputs of one K step, held in registers: loaded for step kb+1 while step kb multiplies
+    uint qw[4];
+    float d = 0.0;
+    vec4 xa = vec4(0.0), xb = vec4(0.0);
+    const bool wok = wr < n_out, xok = xr != NONE;
+    #define LOAD(kb_) {                                                                                    \
+        if (wok) {                                                                                         \
+            d = float(H16(sbase).v[wr * nb + (kb_)]);                                                      \
+            U32 q = FMT == 1 ? U32(qbase + uint64_t(wr) * n_in + (kb_) * 32u + wh * 16u)                   \
+                             : U32(qbase + uint64_t(wr) * nb * 16ul + (kb_) * 16u);                        \
+            qw[0] = q.v[0]; qw[1] = q.v[1]; qw[2] = q.v[2]; qw[3] = q.v[3];                                \
+        }                                                                                                  \
+        if (xok) {                                                                                         \
+            V4 x = V4(pc.a[2] + (uint64_t(xr) * pc.u[2] + (kb_) * 32u + xp * 8u) * 4ul);                   \
+            xa = x.v[0]; xb = x.v[1];                                                                      \
+        }                                                                                                  \
+    }
+    LOAD(0u)
+    for (uint kb = 0; kb < nb; ++kb) {
+        // 16 weights of row wr (elements wh*16 .. wh*16+15 of the block) and 8 activations of column xl
+        if (wok) {
+            if (FMT == 1) {
+                for (uint w = 0; w < 4u; ++w) {
+                    const f16vec4 v = f16vec4(vec4(unpack8(int(qw[w]))) * d);
+                    for (uint i = 0; i < 4u; ++i) Ws[wl * BK + wh * 16u + w * 4u + i] = v[i];
+                }
+            } else {
+                const uint sh = wh * 4u;    // half 0: low nibbles (elements 0..15), half 1: high (16..31)
+                for (uint w = 0; w < 4u; ++w) {
+                    const uint q = qw[w] >> sh;
+                    const f16vec4 v = f16vec4(d * vec4(lut[q & 15u], lut[(q >> 8) & 15u], lut[(q >> 16) & 15u], lut[(q >> 24) & 15u]));
+                    for (uint i = 0; i < 4u; ++i) Ws[wl * BK + wh * 16u + w * 4u + i] = v[i];
+                }
+            }
+        } else {
+            for (uint i = 0; i < 16u; ++i) Ws[wl * BK + wh * 16u + i] = float16_t(0.0);
+        }
+        for (uint i = 0; i < 4u; ++i) { Xs[xl * BK + xp * 8u + i] = float16_t(xa[i]); Xs[xl * BK + xp * 8u + 4u + i] = float16_t(xb[i]); }
+        barrier();
+        if (kb + 1u < nb) LOAD(kb + 1u)
+        for (uint kk = 0; kk < BK; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+            coopMatLoad(a0, Ws, (sm + 0u) * BK + kk, BK, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, Ws, (sm + 16u) * BK + kk, BK, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, Xs, (sn + 0u) * BK + kk, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, Xs, (sn + 16u) * BK + kk, BK, gl_CooperativeMatrixLayoutColumnMajor);
+            c00 = coopMatMulAdd(a0, b0, c00);
+            c01 = coopMatMulAdd(a0, b1, c01);
+            c10 = coopMatMulAdd(a1, b0, c10);
+            c11 = coopMatMulAdd(a1, b1, c11);
+        }
+        barrier();
+    }
+
+    // write out through the subgroup's staging tile: lane -> column lane/2, rows (lane&1)*8 .. +7
+    const uint lane = gl_SubgroupInvocationID;
+    const uint ln = lane >> 1, lm = (lane & 1u) * 8u;
+    for (uint t = 0; t < 4u; ++t) {
+        const uint ti = t >> 1, tj = t & 1u;
+        if (t == 0u) coopMatStore(c00, Cs, sg * 256u, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        else if (t == 1u) coopMatStore(c01, Cs, sg * 256u, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        else if (t == 2u) coopMatStore(c10, Cs, sg * 256u, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        else coopMatStore(c11, Cs, sg * 256u, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        const uint col = sn + tj * 16u + ln;
+        const uint yr = yrow[col];
+        if (yr != NONE) {
+            F32 y = F32(pc.a[3] + uint64_t(yr) * pc.u[3] * 4ul);
+            for (uint i = 0; i < 8u; ++i) {
+                const uint r = row0 + sm + ti * 16u + lm + i;
+                if (r < n_out) y.v[r] = Cs[sg * 256u + ln * 16u + lm + i];
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+}

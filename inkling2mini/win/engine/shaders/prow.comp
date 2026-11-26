@@ -1,0 +1,150 @@
+#version 460
+// Per-row kernels over a prompt chunk; u7 selects. Rows past the chunk's n do nothing.
+//   0 RMSNORM  workgroup (t, z), z < 3: y_z[t] = rms(x_z[t]) * gamma_z (three a dispatch: a11 is the step)
+//              a[z] x  a[4+z] y  a[8+z] gamma (0 none)  u0 length  u1 x row stride  u2 y row stride  f0 eps
+//   1 HEADNORM workgroup (head, t), in place, as headnorm.comp (clip or rms); tau from the position
+//              a0 x [T][heads][d]  a1 per-head scale  u0 d  u1 mode  u2 apply tau  u3 heads  f0 threshold/eps  f1 alpha  f2 floor
+//   2 MIX      workgroup (q, t): out[q][t] = sum_s softmax(n_s[t] . query_q / sqrt(len)) n_s[t]
+//              a0..a7 states [T][len]  u0 state count  u1 len  u3 T (out stride per query, rows)  a9 queries  a10 out
+//   3 TOPK     workgroup t (128 threads used), as topk.comp, ids/weights [T][8]
+//              a0 logits [T][128]  a1 bias  a2 ids  a3 weights  f0 route scale
+//   4 EMBED    workgroup (block of 256 elements, t): out[t] = dequant(token_embd[tokens[t]])
+//              a0 quants  a1 scales  a2 out  u0 length
+//   5 LAST     copy row n-1 of up to 5 [T][len] buffers to single-row buffers: a[2i] src, a[2i+1] dst, u0 len, u1 count
+// a11 is always the prompt step.
+#include "common.glsl"
+#include "pstep.glsl"
+
+layout(local_size_x = 256) in;
+shared float red[64];
+shared float sscale[8];
+shared float prob[8];
+shared float p_[128];
+shared float sel_[128];
+
+float reduce_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float m = 0.0;
+    for (uint k = 0; k < gl_NumSubgroups; ++k) m += red[k];
+    barrier();
+    return m;
+}
+
+void main() {
+    PStep ps = PStep(pc.a[11]);
+    const uint n = ps.n;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint op = pc.u[7];
+
+    if (op == 0) {
+        const uint t = gl_WorkGroupID.x, z = gl_WorkGroupID.y;
+        if (t >= n) return;
+        const uint len = pc.u[0];
+        F32 x = F32(pc.a[z] + uint64_t(t) * pc.u[1] * 4ul);
+        F32 y = F32(pc.a[4 + z] + uint64_t(t) * pc.u[2] * 4ul);
+        float s = 0.0;
+        for (uint i = tid; i < len; i += 256u) { const float v = x.v[i]; s += v * v; }
+        s = reduce_sum(s);
+        const float k = 1.0 / sqrt(s / float(len) + pc.f[0]);
+        const bool hg = pc.a[8 + z] != 0;
+        F32 gm = F32(pc.a[8 + z]);
+        for (uint i = tid; i < len; i += 256u) { const float v = x.v[i] * k; y.v[i] = hg ? v * gm.v[i] : v; }
+    } else if (op == 1) {
+        const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+        if (t >= n) return;
+        const uint d = pc.u[0];
+        F32 x = F32(pc.a[0] + (uint64_t(t) * pc.u[3] + h) * d * 4ul);
+        float v = 0.0;
+        if (tid < d) {
+            v = x.v[tid];
+            if (pc.u[1] == 0 && pc.a[1] != 0) v *= F32(pc.a[1]).v[h * d + tid];
+        }
+        const float ss = reduce_sum(tid < d ? v * v : 0.0);
+        float k;
+        if (pc.u[1] == 0) {
+            k = pc.f[0] / max(sqrt(ss), pc.f[0]);
+            if (pc.u[2] != 0) k *= tau_at(ps.pos0 + t, pc.f[1], pc.f[2]);
+        } else {
+            k = 1.0 / sqrt(ss / float(d) + pc.f[0]);
+        }
+        if (tid < d) x.v[tid] = v * k;
+    } else if (op == 2) {
+        const uint q = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+        if (t >= n) return;
+        const uint ns = pc.u[0], len = pc.u[1];
+        F32 qv = F32(pc.a[9] + uint64_t(q) * len * 4ul);
+        for (uint s = 0; s < ns; ++s) {
+            F32 x = F32(pc.a[s] + uint64_t(t) * len * 4ul);
+            float ss = 0.0, dq = 0.0;
+            for (uint i = tid; i < len; i += 256u) { const float v = x.v[i]; ss += v * v; dq += v * qv.v[i]; }
+            ss = reduce_sum(ss);
+            dq = reduce_sum(dq);
+            if (tid == 0) {
+                const float k = 1.0 / sqrt(ss / float(len) + 1e-6);
+                sscale[s] = k;
+                prob[s] = dq * k / sqrt(float(len));
+            }
+        }
+        barrier();
+        if (tid == 0) {
+            float m = prob[0];
+            for (uint s = 1; s < ns; ++s) m = max(m, prob[s]);
+            float tt = 0.0;
+            for (uint s = 0; s < ns; ++s) { prob[s] = exp(prob[s] - m); tt += prob[s]; }
+            for (uint s = 0; s < ns; ++s) prob[s] = prob[s] / tt * sscale[s];
+        }
+        barrier();
+        F32 dst = F32(pc.a[10] + (uint64_t(q) * pc.u[3] + t) * len * 4ul);
+        for (uint i = tid; i < len; i += 256u) {
+            float acc = 0.0;
+            for (uint s = 0; s < ns; ++s) acc += prob[s] * F32(pc.a[s] + uint64_t(t) * len * 4ul).v[i];
+            dst.v[i] = acc;
+        }
+    } else if (op == 3) {
+        const uint t = gl_WorkGroupID.x;
+        if (t >= n) return;
+        if (tid < 128u) {
+            const float l = F32(pc.a[0]).v[t * 128u + tid];
+            p_[tid] = sigm(l);
+            sel_[tid] = p_[tid] + (pc.a[1] != 0 ? F32(pc.a[1]).v[tid] : 0.0);
+        }
+        barrier();
+        if (tid == 0) {
+            uint ids[8];
+            float sum = 0.0;
+            for (uint k = 0; k < 8u; ++k) {
+                uint best = 0;
+                float bv = -1e30;
+                for (uint i = 0; i < 128u; ++i) if (sel_[i] > bv) { bv = sel_[i]; best = i; }
+                ids[k] = best;
+                sel_[best] = -1e30;
+                sum += p_[best];
+            }
+            sum += 1e-20;
+            for (uint k = 0; k < 8u; ++k) {
+                U32(pc.a[2]).v[t * 8u + k] = ids[k];
+                F32(pc.a[3]).v[t * 8u + k] = p_[ids[k]] / sum * pc.f[0];
+            }
+        }
+    } else if (op == 4) {
+        const uint t = gl_WorkGroupID.y;
+        if (t >= n) return;
+        const uint len = pc.u[0];
+        const uint i = gl_WorkGroupID.x * 256u + tid;
+        if (i >= len) return;
+        const uint tok = ps.tokens[t];
+        const uint w = U32(pc.a[0] + uint64_t(tok) * len).v[i >> 2];
+        const int q = int(unpack8(int(w))[i & 3u]);
+        const float d = float(H16(pc.a[1] + uint64_t(tok) * (len / 32u) * 2ul).v[i >> 5]);
+        F32(pc.a[2] + uint64_t(t) * len * 4ul).v[i] = d * float(q);
+    } else if (op == 5) {
+        const uint len = pc.u[0];
+        for (uint b = 0; b < pc.u[1]; ++b) {
+            F32 src = F32(pc.a[2u * b] + uint64_t(n - 1u) * len * 4ul);
+            F32 dst = F32(pc.a[2u * b + 1u]);
+            for (uint i = tid; i < len; i += 256u) dst.v[i] = src.v[i];
+        }
+    }
+}

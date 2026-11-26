@@ -1,0 +1,137 @@
+#version 460
+// Prompt attention: a workgroup takes 16 consecutive queries of one head and streams the keys through shared memory
+// in blocks of 32, with an online softmax. The zero sink logit is the softmax's starting point (m = 0, l = 1).
+//   s = q.k / sqrt(d) + (rel_bias[dist] . r_q (0 when dist >= extent)) - sink_q;  masked when the key is after the query
+//   or, on SWA layers, dist >= window.
+//   a0 q [T][24][128]  a1 r [T][24][16]  a2 sinks [T][24]  a3 rel_bias [1024][16]  a4 K cache  a5 V cache
+//   a6 out [T][24][128]  a8 pstep
+//   u0 window (0 = full)  u1 ring rows (0 = linear)  u2 heads per kv head  f0 kq scale
+#include "common.glsl"
+#include "pstep.glsl"
+
+layout(local_size_x = 256) in;
+
+const uint D = 128u, NQ = 16u, NK = 32u, KVW = 1024u, EXTENT = 1024u, NREL = 16u, H = 24u;
+
+shared vec4 Qs[NQ][D / 4u];
+shared f16vec4 Ks[NK][D / 4u];
+shared f16vec4 Vs[NK][D / 4u];
+shared float S[NQ][NK];
+shared float Rs[NQ][NREL];
+shared float sink[NQ];
+shared float mrow[NQ], lrow[NQ], alpha[NQ];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint t0 = gl_WorkGroupID.x * NQ;
+    const uint h = gl_WorkGroupID.y;
+    const uint g = h / pc.u[2];
+    PStep ps = PStep(pc.a[8]);
+    const uint n = ps.n;
+    if (t0 >= n) return;
+    const uint pos0 = ps.pos0;
+    const uint win = pc.u[0];
+    const uint ring = pc.u[1];
+    const uint tl = min(t0 + NQ, n) - 1u;      // last valid query of the tile
+    const uint pq_first = pos0 + t0, pq_last = pos0 + tl;
+    const uint kmin = (win != 0u && pq_first + 1u > win) ? pq_first + 1u - win : 0u;
+
+    // load the tile's queries, relative features and sinks
+    for (uint i = tid; i < NQ * (D / 4u); i += 256u) {
+        const uint qi = i / (D / 4u), d4 = i % (D / 4u);
+        const uint t = min(t0 + qi, tl);
+        Qs[qi][d4] = V4(pc.a[0]).v[(t * H + h) * (D / 4u) + d4];
+    }
+    {
+        const uint qi = tid / NREL, k = tid % NREL;
+        const uint t = min(t0 + qi, tl);
+        Rs[qi][k] = F32(pc.a[1]).v[(t * H + h) * NREL + k];
+    }
+    if (tid < NQ) {
+        const uint t = min(t0 + tid, tl);
+        sink[tid] = F32(pc.a[2]).v[t * H + h];
+        mrow[tid] = 0.0;
+        lrow[tid] = 1.0;
+    }
+    float o[8];
+    for (uint k = 0; k < 8u; ++k) o[k] = 0.0;
+    const uint oq = tid >> 4;                 // this thread's query for the output
+    const uint od = (tid & 15u) * 8u;         // and its 8 dims
+    barrier();
+
+    H16V4 kc = H16V4(pc.a[4]);
+    H16V4 vc = H16V4(pc.a[5]);
+    F32 rb = F32(pc.a[3]);
+    const float scale = pc.f[0];
+
+    for (uint kb = kmin; kb <= pq_last; kb += NK) {
+        // stage 32 keys and values (positions past the tile's last query are masked below)
+        for (uint i = tid; i < NK * (D / 4u); i += 256u) {
+            const uint kj = i / (D / 4u), d4 = i % (D / 4u);
+            const uint p = kb + kj;
+            if (p <= pq_last) {
+                const uint row = ring != 0u ? p % ring : p;
+                Ks[kj][d4] = kc.v[(row * KVW + g * D) / 4u + d4];
+                Vs[kj][d4] = vc.v[(row * KVW + g * D) / 4u + d4];
+            } else {
+                Ks[kj][d4] = f16vec4(0.0);
+                Vs[kj][d4] = f16vec4(0.0);
+            }
+        }
+        barrier();
+        // scores: 16 x 32, two a thread
+        for (uint s2 = 0; s2 < 2u; ++s2) {
+            const uint qi = tid >> 4;
+            const uint kj = (tid & 15u) * 2u + s2;
+            const uint pq = pos0 + min(t0 + qi, tl);
+            const uint pk = kb + kj;
+            float s = -1e30;
+            const bool valid_q = t0 + qi <= tl;
+            if (valid_q && pk <= pq && (win == 0u || pq - pk < win)) {
+                float dt = 0.0;
+                for (uint d4 = 0; d4 < D / 4u; ++d4) dt += dot(Qs[qi][d4], vec4(Ks[kj][d4]));
+                const uint dist = pq - pk;
+                float b = 0.0;
+                if (dist < EXTENT) {
+                    for (uint k = 0; k < NREL; ++k) b += rb.v[dist * NREL + k] * Rs[qi][k];
+                }
+                s = dt * scale + (b - sink[qi]);
+            }
+            S[qi][kj] = s;
+        }
+        barrier();
+        if (tid < NQ) {
+            float m = mrow[tid];
+            for (uint j = 0; j < NK; ++j) m = max(m, S[tid][j]);
+            const float a = exp(mrow[tid] - m);
+            float l = lrow[tid] * a;
+            for (uint j = 0; j < NK; ++j) {
+                const float p = exp(S[tid][j] - m);
+                S[tid][j] = p;
+                l += p;
+            }
+            mrow[tid] = m;
+            lrow[tid] = l;
+            alpha[tid] = a;
+        }
+        barrier();
+        {
+            const float a = alpha[oq];
+            for (uint k = 0; k < 8u; ++k) o[k] *= a;
+            for (uint j = 0; j < NK; ++j) {
+                const float p = S[oq][j];
+                const vec4 v0 = vec4(Vs[j][od / 4u]), v1 = vec4(Vs[j][od / 4u + 1u]);
+                o[0] += p * v0.x; o[1] += p * v0.y; o[2] += p * v0.z; o[3] += p * v0.w;
+                o[4] += p * v1.x; o[5] += p * v1.y; o[6] += p * v1.z; o[7] += p * v1.w;
+            }
+        }
+        barrier();
+    }
+
+    if (t0 + oq <= tl) {
+        const float inv = 1.0 / lrow[oq];
+        F32 out_ = F32(pc.a[6]);
+        const uint base = ((t0 + oq) * H + h) * D + od;
+        for (uint k = 0; k < 8u; ++k) out_.v[base + k] = o[k] * inv;
+    }
+}

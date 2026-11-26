@@ -10,12 +10,19 @@ namespace ink {
 
 class Engine {
 public:
-    Engine(const Model & m, int max_ctx);
+    // profile: GPU timestamps at every stage, summed per kernel group; report() prints them
+    Engine(const Model & m, int max_ctx, bool profile = false);
+    void report();
     ~Engine();
     void reset();
     // run token at the next position; logits gets kVocab values. With a trace, every intermediate the
     // CPU reference names is read back after the step (slow; for --check only).
     void step(int token, std::vector<float> & logits, const Trace & trace = {});
+    // run a prompt at the next positions, in chunks (batched matmuls); logits gets the last token's
+    void prefill(const std::vector<int> & tokens, std::vector<float> & logits);
+    // after a prefill: the last chunk's layer outputs (l_out) and expert ids (moe_ids), per visit and row
+    using Trace2 = std::function<void(const char * name, int visit, int row, const float * data, int n)>;
+    void prefill_debug(const Trace2 & tr);
 
 private:
     struct Impl;

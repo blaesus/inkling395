@@ -11,6 +11,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <map>
@@ -56,6 +57,12 @@ std::vector<uint32_t> read_spv(const std::string & path) {
 }
 
 // a weight on the GPU: quants (or f32 rows) and, for quantised types, the f16 scales
+// prompt chunks: up to kChunk tokens a submit. SWA caches are rings of kRing rows, so that a chunk's own keys
+// never overwrite ones its earliest query still needs (window + chunk - 1 positions are live at once).
+constexpr int kChunk = 512;
+constexpr int kRing = kWindow + kChunk;
+constexpr uint32_t kBatchFrom = 4;   // measured on mss1: 2 tokens 0.13 s batched / 0.08 s serial, 4: 0.16 / 0.17
+
 struct GTensor {
     uint32_t type = 0;
     uint64_t q = 0, s = 0;
@@ -74,7 +81,9 @@ struct Engine::Impl {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t qfam = 0;
     VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;    // the one being recorded
+    VkCommandBuffer dcmd = VK_NULL_HANDLE;   // decode: one token
+    VkCommandBuffer pcmd = VK_NULL_HANDLE;   // prefill: one chunk of up to kChunk tokens
     VkFence fence = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::map<std::string, VkPipeline> pipes;
@@ -113,6 +122,13 @@ struct Engine::Impl {
     std::array<uint64_t, kVisits> kc{}, vc{};
     uint64_t scratch = 0;             // attention scores [24][max_ctx]
     uint64_t logits_addr = 0;
+    uint64_t pstep_addr = 0;
+    uint8_t * pstep_map = nullptr;
+    int arena_pp = -1;                 // prefill: values that live across layer visits ([kChunk][kEmbd] streams)
+    uint64_t pscr_base = 0;            // prefill: one visit's scratch, rewound at every visit
+    size_t pscr_cap = 0, pscr_used = 0;
+    std::vector<uint64_t> p_louts, p_ids, p_router;   // per visit, kept for prefill_debug
+    uint32_t p_last_n = 0;
     const float * logits_map = nullptr;
     int pos = 0;
 
@@ -120,7 +136,67 @@ struct Engine::Impl {
     std::vector<TraceEntry> traces;
     std::map<uint64_t, uint8_t *> act_host;   // act block addr -> host pointer
 
-    Impl(const Model & model, int ctx) : m(model), max_ctx(ctx) {}
+    // profiler: a timestamp at every barrier; a stage is named by the kernels dispatched since the last one
+    bool profile = false;
+    float ts_period = 1.0f;                  // ns a tick
+    VkQueryPool qpool[2] = {};               // decode, prefill
+    std::vector<std::string> stage_names[2];
+    std::string pending;
+    struct Stat { double ms = 0; long n = 0; };
+    std::map<std::string, Stat> prof[2];
+    double prof_total[2] = {};
+    long prof_submits[2] = {};
+    static constexpr uint32_t kMaxStamps = 8192;
+    int cb_index() const { return cmd == pcmd ? 1 : 0; }
+
+    void stamp() {
+        if (!profile) return;
+        const int c = cb_index();
+        stage_names[c].push_back(pending);
+        pending.clear();
+        INK_CHECK(stage_names[c].size() < kMaxStamps, "engine: too many profiler stamps");
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool[c], uint32_t(stage_names[c].size()));
+    }
+    void stamp_begin() {
+        if (!profile) return;
+        const int c = cb_index();
+        stage_names[c].clear();
+        pending.clear();
+        vkCmdResetQueryPool(cmd, qpool[c], 0, kMaxStamps);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool[c], 0);
+    }
+    void collect(int c) {
+        if (!profile) return;
+        const size_t n = stage_names[c].size() + 1;
+        std::vector<uint64_t> t(n);
+        VK(vkGetQueryPoolResults(dev, qpool[c], 0, uint32_t(n), n * 8, t.data(), 8,
+                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        for (size_t i = 1; i < n; ++i) {
+            const double ms = double(t[i] - t[i - 1]) * ts_period * 1e-6;
+            Stat & st = prof[c][stage_names[c][i - 1]];
+            st.ms += ms;
+            ++st.n;
+        }
+        prof_total[c] += double(t[n - 1] - t[0]) * ts_period * 1e-6;
+        ++prof_submits[c];
+    }
+    void report() {
+        const char * what[2] = {"decode (a token)", "prefill (a chunk)"};
+        for (int c = 0; c < 2; ++c) {
+            if (!prof_submits[c]) continue;
+            std::vector<std::pair<std::string, Stat>> v(prof[c].begin(), prof[c].end());
+            std::sort(v.begin(), v.end(), [](auto & a, auto & b) { return a.second.ms > b.second.ms; });
+            const double per = prof_total[c] / prof_submits[c];
+            std::fprintf(stderr, "profile, %s: %ld submits, %.2f ms each on the GPU\n", what[c], prof_submits[c], per);
+            for (auto & [name, st] : v) {
+                if (st.ms / prof_total[c] < 0.005) continue;
+                std::fprintf(stderr, "  %6.1f%%  %8.3f ms  %5ld stages  %s\n", 100 * st.ms / prof_total[c],
+                             st.ms / prof_submits[c], st.n / prof_submits[c], name.empty() ? "(none)" : name.c_str());
+            }
+        }
+    }
+
+    Impl(const Model & model, int ctx, bool prof_) : m(model), max_ctx(ctx), profile(prof_) {}
 
     // ---------------------------------------------------------------- Vulkan setup
 
@@ -140,6 +216,7 @@ struct Engine::Impl {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(phys, &props);
         std::fprintf(stderr, "engine: %s\n", props.deviceName);
+        ts_period = props.limits.timestampPeriod;
         vkGetPhysicalDeviceMemoryProperties(phys, &memprops);
 
         uint32_t nq = 0;
@@ -150,7 +227,33 @@ struct Engine::Impl {
         for (uint32_t i = 0; i < nq; ++i) if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qfam = i; break; }
         INK_CHECK(qfam != UINT32_MAX, "engine: no compute queue");
 
+        // cooperative matrices (the WMMA units): the prompt GEMMs need 16x16x16 f16 x f16 -> f32 at subgroup scope
+        {
+            auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            INK_CHECK(get, "engine: no VK_KHR_cooperative_matrix");
+            uint32_t nc = 0;
+            get(phys, &nc, nullptr);
+            std::vector<VkCooperativeMatrixPropertiesKHR> cp(nc, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+            get(phys, &nc, cp.data());
+            bool ok = false;
+            for (const auto & c : cp) {
+                if (getenv("INK_COOPMAT")) {
+                    std::fprintf(stderr, "coopmat M%u N%u K%u A%d B%d C%d R%d scope %d\n", c.MSize, c.NSize, c.KSize,
+                                 c.AType, c.BType, c.CType, c.ResultType, c.scope);
+                }
+                ok |= c.MSize == 16 && c.NSize == 16 && c.KSize == 16 && c.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                      c.BType == VK_COMPONENT_TYPE_FLOAT16_KHR && c.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                      c.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && c.scope == VK_SCOPE_SUBGROUP_KHR;
+            }
+            INK_CHECK(ok, "engine: no 16x16x16 f16 -> f32 cooperative matrix");
+        }
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        fcm.cooperativeMatrix = VK_TRUE;
         VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        f13.pNext = &fcm;
+        f13.subgroupSizeControl = VK_TRUE;
+        f13.computeFullSubgroups = VK_TRUE;
         f13.synchronization2 = VK_TRUE;
         f13.maintenance4 = VK_TRUE;
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -176,6 +279,9 @@ struct Engine::Impl {
         qci.pQueuePriorities = &prio;
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.pNext = &f2;
+        const char * exts[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = exts;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         VK(vkCreateDevice(phys, &dci, nullptr, &dev));
@@ -188,8 +294,11 @@ struct Engine::Impl {
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cai.commandPool = pool;
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cai.commandBufferCount = 1;
-        VK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+        cai.commandBufferCount = 2;
+        VkCommandBuffer cbs[2];
+        VK(vkAllocateCommandBuffers(dev, &cai, cbs));
+        dcmd = cbs[0];
+        pcmd = cbs[1];
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VK(vkCreateFence(dev, &fci, nullptr, &fence));
 
@@ -198,9 +307,16 @@ struct Engine::Impl {
         plci.pushConstantRangeCount = 1;
         plci.pPushConstantRanges = &pcr;
         VK(vkCreatePipelineLayout(dev, &plci, nullptr, &layout));
+        if (profile) {
+            INK_CHECK(qf[qfam].timestampValidBits > 0, "engine: the compute queue has no timestamps");
+            VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qp.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qp.queryCount = kMaxStamps;
+            for (VkQueryPool & q : qpool) VK(vkCreateQueryPool(dev, &qp, nullptr, &q));
+        }
     }
 
-    void make_pipe(const std::string & name, const std::string & file, int fmt = -1) {
+    void make_pipe(const std::string & name, const std::string & file, int fmt = -1, uint32_t subgroup = 0) {
         const std::vector<uint32_t> code = read_spv(exe_dir() + "/shaders/" + file + ".spv");
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = code.size() * 4;
@@ -217,6 +333,12 @@ struct Engine::Impl {
         cpci.stage.module = mod;
         cpci.stage.pName = "main";
         cpci.stage.pSpecializationInfo = fmt >= 0 ? &si : nullptr;
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+        if (subgroup) {
+            rss.requiredSubgroupSize = subgroup;
+            cpci.stage.pNext = &rss;
+            cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        }
         cpci.layout = layout;
         VkPipeline p;
         VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p));
@@ -228,6 +350,10 @@ struct Engine::Impl {
         make_pipe("gemv_q8_0", "gemv", 1);
         make_pipe("gemv_iq4_nl", "gemv", 2);
         for (const char * n : {"ew", "rmsnorm", "headnorm", "conv", "kvstore", "attn", "mix", "topk", "embed"}) make_pipe(n, n);
+        make_pipe("gemm_f32", "gemm", 0);
+        make_pipe("gemm_q8_0", "gemm_cm", 1, 32);
+        make_pipe("gemm_iq4_nl", "gemm_cm", 2, 32);
+        for (const char * n : {"pattn", "prow", "pchunk"}) make_pipe(n, n);
     }
 
     // ---------------------------------------------------------------- memory
@@ -379,7 +505,7 @@ struct Engine::Impl {
         conv_addr = alloc(arena_act, conv_bytes, &host);
         std::memset(host, 0, conv_bytes);
         for (const Visit & v : Model::schedule()) {
-            const size_t rows = m.layers[v.layer].swa ? kWindow : size_t(max_ctx);
+            const size_t rows = m.layers[v.layer].swa ? size_t(kRing) : size_t(max_ctx);
             kc[v.slot] = alloc(arena_kv, rows * kKvDim * 2);
             vc[v.slot] = alloc(arena_kv, rows * kKvDim * 2);
         }
@@ -387,11 +513,14 @@ struct Engine::Impl {
         uint8_t * lh;
         logits_addr = alloc(arena_out, size_t(kVocab) * 4, &lh);
         logits_map = reinterpret_cast<const float *>(lh);
+        pstep_addr = alloc(arena_act, 16 + size_t(kChunk) * 4, &host);
+        pstep_map = host;
     }
 
     // ---------------------------------------------------------------- recording
 
     void barrier() {
+        stamp();
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -400,6 +529,13 @@ struct Engine::Impl {
     }
 
     void dispatch(const char * pipe, const Push & p, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) {
+        if (profile) {
+            std::string nm = pipe;
+            if (nm.rfind("gemm", 0) == 0 && p.a[4]) nm += "[experts]";
+            if (nm == "prow" || nm == "pchunk") nm += "." + std::to_string(p.u[7]);
+            if (nm == "ew") nm += "." + std::to_string(p.u[0]);
+            if (("+" + pending + "+").find("+" + nm + "+") == std::string::npos) pending += (pending.empty() ? "" : "+") + nm;
+        }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes.at(pipe));
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push), &p);
         vkCmdDispatch(cmd, gx, gy, gz);
@@ -570,7 +706,7 @@ struct Engine::Impl {
         {
             Push p;
             p.a[0] = k; p.a[1] = v; p.a[2] = kc[slot]; p.a[3] = vc[slot]; p.a[4] = step_addr;
-            p.u[0] = kKvDim; p.u[1] = swa ? kWindow : 0;
+            p.u[0] = kKvDim; p.u[1] = swa ? kRing : 0;
             dispatch("kvstore", p, kKvDim / 256);
         }
         barrier();
@@ -580,6 +716,7 @@ struct Engine::Impl {
             p.a[0] = q; p.a[1] = r; p.a[2] = sinks; p.a[3] = G.rel_bias.q; p.a[4] = kc[slot]; p.a[5] = vc[slot];
             p.a[6] = attn_raw; p.a[7] = scratch; p.a[8] = step_addr;
             p.u[0] = swa ? kWindow : 0; p.u[1] = uint32_t(max_ctx); p.u[2] = kHeads / kHeadsKv;
+            p.u[3] = swa ? kRing : 0;
             p.f[0] = 1.0f / std::sqrt(float(kHeadDim));
             dispatch("attn", p, kHeads);
         }
@@ -617,6 +754,7 @@ struct Engine::Impl {
         const uint64_t lg = act(kExperts), ids = act(kExpertsUsed), wts = act(kExpertsUsed);
         gemv(G.gate_inp, xn, lg, kEmbd, kExperts);
         barrier();
+        trace("router", vi, lg, kExperts);
         {
             Push p;
             p.a[0] = lg; p.a[1] = G.exp_probs_b.q; p.a[2] = ids; p.a[3] = wts;
@@ -645,8 +783,10 @@ struct Engine::Impl {
     }
 
     void record() {
+        cmd = dcmd;
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK(vkBeginCommandBuffer(cmd, &bi));
+        stamp_begin();
 
         const uint64_t e = act(kEmbd), x0 = act(kEmbd);
         {
@@ -699,12 +839,431 @@ struct Engine::Impl {
         barrier();
         ew(5, kVocab, {logits_addr}, {}, {m.hp.logit_softcap});
 
+        stamp();
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
         VK(vkEndCommandBuffer(cmd));
+    }
+
+    // ---------------------------------------------------------------- prefill
+    //
+    // The same forward pass over a chunk of up to kChunk tokens, recorded once into pcmd. Every [token][width]
+    // activation is a buffer of kChunk rows; the chunk's real size n (and its first position) is in the prompt
+    // step buffer, so rows past n are never read. Matmuls are GEMMs (each weight read once a chunk), the MoE is a
+    // GEMM per expert over the tokens routed to it, attention is a tiled online-softmax kernel. A visit's
+    // intermediates come from a scratch region rewound at every visit; only the residual streams (layer outputs,
+    // which become blocks, banks and the prelude) are kept for the whole chunk.
+
+    uint64_t ps(size_t floats) {               // a visit's scratch
+        const size_t bytes = (floats * 4 + 255) / 256 * 256;
+        INK_CHECK(pscr_used + bytes <= pscr_cap, "engine: prefill scratch exhausted");
+        const uint64_t a = pscr_base + pscr_used;
+        pscr_used += bytes;
+        return a;
+    }
+    uint64_t pp() { return alloc(arena_pp, size_t(kChunk) * kEmbd * 4); }   // a kept [kChunk][kEmbd] stream
+    static constexpr uint64_t kRowBytes = uint64_t(kChunk) * kEmbd * 4;   // one [kChunk][kEmbd] buffer
+
+    void p_gemm(const GTensor & w, uint64_t x, uint64_t y, int n_in, int n_out, int x_stride, int y_stride,
+                uint64_t offs = 0, uint64_t list = 0, int xsel = 0) {
+        Push p;
+        p.a[0] = w.q; p.a[1] = w.s; p.a[2] = x; p.a[3] = y; p.a[4] = offs; p.a[5] = list;
+        p.a[6] = w.q_expert; p.a[7] = w.s_expert; p.a[8] = pstep_addr;
+        p.u[0] = uint32_t(n_in); p.u[1] = uint32_t(n_out); p.u[2] = uint32_t(x_stride); p.u[3] = uint32_t(y_stride);
+        p.u[4] = uint32_t(xsel);
+        const char * pipe = w.type == GGML_F32 ? "gemm_f32" : w.type == GGML_Q8_0 ? "gemm_q8_0" : "gemm_iq4_nl";
+        const uint32_t bm = w.type == GGML_F32 ? 64 : 128;   // gemm (f32 FMA) tiles 64 rows, gemm_cm 128
+        dispatch(pipe, p, uint32_t((n_out + bm - 1) / bm), uint32_t(kChunk / 64), offs ? uint32_t(kExperts) : 1u);
+    }
+    void p_dense(const GTensor & w, uint64_t x, uint64_t y, int n_in, int n_out) { p_gemm(w, x, y, n_in, n_out, n_in, n_out); }
+
+    void p_row(uint32_t op, Push p, uint32_t gx, uint32_t gy = 1) {
+        p.u[7] = op;
+        p.a[11] = pstep_addr;
+        dispatch("prow", p, gx, gy);
+    }
+    void p_chunk(uint32_t op, Push p, uint32_t threads) {
+        p.u[7] = op;
+        p.a[11] = pstep_addr;
+        dispatch("pchunk", p, (threads + 255) / 256);
+    }
+    // per-element over n rows of `width`: ADD (0), MULSIG (1), CTRL (4)
+    void p_ew(uint32_t op, int width, std::initializer_list<uint64_t> addrs) {
+        Push p;
+        int i = 0;
+        for (uint64_t a : addrs) p.a[i++] = a;
+        p.u[0] = uint32_t(width);
+        p_chunk(op, p, uint32_t(kChunk) * uint32_t(width));
+    }
+
+    // rms norms of [T][len] rows, three a dispatch; xs / ys are row strides in floats
+    void p_rmsnorm(const std::vector<std::array<uint64_t, 3>> & xyg, int len, int xs, int ys, float eps) {
+        for (size_t b = 0; b < xyg.size(); b += 3) {
+            Push p;
+            const size_t nz = std::min<size_t>(3, xyg.size() - b);
+            for (size_t z = 0; z < nz; ++z) { p.a[z] = xyg[b + z][0]; p.a[4 + z] = xyg[b + z][1]; p.a[8 + z] = xyg[b + z][2]; }
+            p.u[0] = uint32_t(len); p.u[1] = uint32_t(xs); p.u[2] = uint32_t(ys);
+            p.f[0] = eps;
+            p_row(0, p, uint32_t(kChunk), uint32_t(nz));
+        }
+    }
+
+    void p_headnorm(uint64_t x, uint64_t scale, int heads, int dim, int mode, bool tau, float t) {
+        Push p;
+        p.a[0] = x; p.a[1] = scale;
+        p.u[0] = uint32_t(dim); p.u[1] = uint32_t(mode); p.u[2] = tau ? 1 : 0; p.u[3] = uint32_t(heads);
+        p.f[0] = t; p.f[1] = m.hp.log_alpha; p.f[2] = m.hp.log_floor;
+        p_row(1, p, uint32_t(heads), uint32_t(kChunk));
+    }
+
+    // out [nq][kChunk][kEmbd]
+    uint64_t p_mix(const std::vector<uint64_t> & states, const GTensor & q, int nq) {
+        INK_CHECK(states.size() <= 8, "engine: more than 8 states in a depth mix");
+        const uint64_t out = ps(size_t(nq) * kChunk * kEmbd);
+        Push p;
+        for (size_t s = 0; s < states.size(); ++s) p.a[s] = states[s];
+        p.a[9] = q.q; p.a[10] = out;
+        p.u[0] = uint32_t(states.size()); p.u[1] = kEmbd; p.u[3] = kChunk;
+        p_row(2, p, uint32_t(nq), uint32_t(kChunk));
+        return out;
+    }
+
+    void p_conv(uint64_t cur, const GTensor & w, int slot, int offset, uint64_t out, int c, uint64_t dyn) {
+        Push p;
+        p.a[0] = cur; p.a[1] = w.q;
+        p.a[2] = conv_addr + (size_t(slot) * kConvChannels + offset) * (kConv - 1) * 4;
+        p.a[3] = out; p.a[4] = dyn;
+        p.u[0] = uint32_t(c); p.u[1] = kHeadDim; p.u[2] = kHeadsKv;
+        p.f[0] = 1.0f / std::sqrt(float((dyn ? 2 : 1) * kConv + 1));
+        p_chunk(5, p, uint32_t(c));
+    }
+
+    std::vector<uint64_t> p_control(const std::vector<uint64_t> & cur, const std::vector<uint64_t> & msg,
+                                    const GLayer & G, const std::vector<int> & cs) {
+        const size_t n = cur.size();
+        std::vector<uint64_t> gate(n), low(n), gain(n), forget(n), out(n);
+        std::vector<std::array<uint64_t, 3>> norms;
+        for (size_t i = 0; i < n; ++i) {
+            gate[i] = ps(size_t(kChunk) * 2 * kEmbd);
+            norms.push_back({cur[i], gate[i], 0});
+            norms.push_back({msg[i], gate[i] + kEmbd * 4, 0});
+        }
+        p_rmsnorm(norms, kEmbd, kEmbd, 2 * kEmbd, 1e-6f);
+        barrier();
+        for (size_t i = 0; i < n; ++i) {
+            low[i] = ps(size_t(kChunk) * kGateRank);
+            p_dense(G.ctrl_down[cs[i]], gate[i], low[i], 2 * kEmbd, kGateRank);
+        }
+        barrier();
+        for (size_t i = 0; i < n; ++i) {
+            gain[i] = ps(size_t(kChunk) * kEmbd);
+            forget[i] = ps(size_t(kChunk) * kEmbd);
+            p_dense(G.ctrl_gain[cs[i]], low[i], gain[i], kGateRank, kEmbd);
+            p_dense(G.ctrl_forget[cs[i]], low[i], forget[i], kGateRank, kEmbd);
+        }
+        barrier();
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = ps(size_t(kChunk) * kEmbd);
+            p_ew(4, kEmbd, {cur[i], msg[i], gain[i], forget[i], out[i]});
+        }
+        barrier();
+        return out;
+    }
+
+    uint64_t p_layer(const Visit & vis, uint64_t cur, std::vector<uint64_t> & blks, uint64_t msgs) {
+        const Layer & S = m.layers[vis.layer];
+        const GLayer & G = L[vis.layer];
+        const bool swa = S.swa;
+        const int slot = vis.slot;
+        const HParams & hp = m.hp;
+        const size_t T = kChunk;
+
+        uint64_t in[3] = {cur, cur, cur};
+        if (S.attn_res_query) {
+            std::vector<uint64_t> st = blks;
+            st.push_back(cur);
+            const int nq = swa ? 1 : 3;
+            const uint64_t mixed = p_mix(st, G.attn_res_query, nq);
+            barrier();
+            for (int j = 0; j < 3; ++j) in[j] = mixed + uint64_t(swa ? 0 : j) * kRowBytes;
+        }
+        if (msgs) {
+            std::vector<uint64_t> o = p_control({in[0], in[1], in[2]},
+                                                {msgs, msgs + kRowBytes, msgs + 2 * kRowBytes}, G, {0, 1, 2});
+            for (int j = 0; j < 3; ++j) in[j] = o[j];
+        }
+        uint64_t n0 = ps(T * kEmbd), n1, n2;
+        if (swa && msgs) {
+            n1 = ps(T * kEmbd); n2 = ps(T * kEmbd);
+            p_rmsnorm({{in[0], n0, G.attn_norm.q}, {in[1], n1, G.attn_norm.q}, {in[2], n2, G.attn_norm.q}}, kEmbd, kEmbd, kEmbd, hp.rms_eps);
+        } else if (swa) {
+            p_rmsnorm({{in[0], n0, G.attn_norm.q}}, kEmbd, kEmbd, kEmbd, hp.rms_eps);
+            n1 = n2 = n0;
+        } else {
+            n1 = ps(T * kEmbd); n2 = ps(T * kEmbd);
+            p_rmsnorm({{in[0], n0, G.q_inp_norm.q}, {in[1], n1, G.k_inp_norm.q}, {in[2], n2, G.v_inp_norm.q}}, kEmbd, kEmbd, kEmbd, hp.rms_eps);
+        }
+        barrier();
+
+        const uint64_t q = ps(T * kQDim), kraw = ps(T * kKvDim), vraw = ps(T * kKvDim), r = ps(T * kRel * kHeads),
+                       sinks = ps(T * kHeads), gate = ps(T * kQDim);
+        uint64_t dk = 0, dv = 0;
+        p_dense(G.wq, n0, q, kEmbd, kQDim);
+        p_dense(G.wk, n1, kraw, kEmbd, kKvDim);
+        p_dense(G.wv, n2, vraw, kEmbd, kKvDim);
+        p_dense(G.wrel, n0, r, kEmbd, kRel * kHeads);
+        p_dense(G.wsink, n0, sinks, kEmbd, kHeads);
+        p_dense(G.wgate, n0, gate, kEmbd, kQDim);
+        if (!swa) {
+            dk = ps(T * kConv * kHeadsKv);
+            dv = ps(T * kConv * kHeadsKv);
+            p_dense(G.k_conv_proj, n1, dk, kEmbd, kConv * kHeadsKv);
+            p_dense(G.v_conv_proj, n2, dv, kEmbd, kConv * kHeadsKv);
+        }
+        barrier();
+        const uint64_t k = ps(T * kKvDim), v = ps(T * kKvDim);
+        p_conv(kraw, G.k_conv, slot, kConvOffK, k, kKvDim, dk);
+        p_conv(vraw, G.v_conv, slot, kConvOffV, v, kKvDim, dv);
+        p_headnorm(q, G.q_clip.q, kHeads, kHeadDim, 0, !swa, hp.qk_clip);
+        p_headnorm(r, G.rel_clip.q, kHeads, kRel, 0, !swa, hp.rel_clip);
+        barrier();
+        p_headnorm(k, 0, kHeadsKv, kHeadDim, 0, false, hp.qk_clip);
+        p_headnorm(v, 0, kHeadsKv, kHeadDim, 1, false, hp.rms_eps);
+        barrier();
+        {
+            Push p;
+            p.a[0] = k; p.a[1] = v; p.a[2] = kc[slot]; p.a[3] = vc[slot];
+            p.u[0] = kKvDim; p.u[1] = swa ? kRing : 0;
+            p_chunk(6, p, uint32_t(T) * kKvDim);
+        }
+        barrier();
+        const uint64_t attn_raw = ps(T * kQDim);
+        {
+            Push p;
+            p.a[0] = q; p.a[1] = r; p.a[2] = sinks; p.a[3] = G.rel_bias.q; p.a[4] = kc[slot]; p.a[5] = vc[slot];
+            p.a[6] = attn_raw; p.a[8] = pstep_addr;
+            p.u[0] = swa ? kWindow : 0; p.u[1] = swa ? kRing : 0; p.u[2] = kHeads / kHeadsKv;
+            p.f[0] = 1.0f / std::sqrt(float(kHeadDim));
+            dispatch("pattn", p, uint32_t(kChunk / 16), kHeads);
+        }
+        barrier();
+        const uint64_t attn = ps(T * kQDim);
+        p_ew(1, kQDim, {attn_raw, gate, attn});
+        barrier();
+        const uint64_t o = ps(T * kEmbd), oc = ps(T * kEmbd);
+        p_dense(G.wo, attn, o, kQDim, kEmbd);
+        barrier();
+        p_conv(o, G.attn_post_conv, slot, kConvOffAttn, oc, kEmbd, 0);
+        barrier();
+
+        uint64_t h;
+        if (vis.layer % kBlock == 0) {
+            blks.push_back(cur);
+            h = oc;
+        } else {
+            h = ps(T * kEmbd);
+            p_ew(0, kEmbd, {cur, oc, h});
+            barrier();
+        }
+        std::vector<uint64_t> st = blks;
+        st.push_back(h);
+        uint64_t x = p_mix(st, G.ffn_res_query, 1);
+        barrier();
+        if (msgs) x = p_control({x}, {msgs + 3 * kRowBytes}, G, {3})[0];
+        const uint64_t xn = ps(T * kEmbd);
+        p_rmsnorm({{x, xn, G.ffn_norm.q}}, kEmbd, kEmbd, kEmbd, hp.rms_eps);
+        barrier();
+
+        const uint64_t lg = alloc(arena_pp, T * kExperts * 4), ids = alloc(arena_pp, T * kExpertsUsed * 4), wts = ps(T * kExpertsUsed);
+        p_ids.push_back(ids);
+        p_router.push_back(lg);
+        p_dense(G.gate_inp, xn, lg, kEmbd, kExperts);
+        barrier();
+        {
+            Push p;
+            p.a[0] = lg; p.a[1] = G.exp_probs_b.q; p.a[2] = ids; p.a[3] = wts;
+            p.f[0] = hp.route_scale;
+            p_row(3, p, uint32_t(T));
+        }
+        barrier();
+        const uint64_t offs = ps(kExperts + 1), list = ps(T * kExpertsUsed);
+        {
+            Push p;
+            p.a[0] = ids; p.a[1] = offs; p.a[2] = list;
+            p.u[7] = 7;
+            p.a[11] = pstep_addr;
+            dispatch("pchunk", p, 1);
+        }
+        barrier();
+        const uint64_t gu = ps(T * kExpertsUsed * 2 * kFf), a = ps(T * kExpertsUsed * kFf), ey = ps(T * kExpertsUsed * kEmbd);
+        p_gemm(G.gate_up_exps, xn, gu, kEmbd, 2 * kFf, kEmbd, 2 * kFf, offs, list, 0);
+        barrier();
+        {
+            Push p;
+            p.a[0] = gu; p.a[1] = a;
+            p.u[0] = kFf;
+            p.f[0] = hp.situ_beta; p.f[1] = hp.situ_lin_beta;
+            p_chunk(2, p, uint32_t(T) * kExpertsUsed * kFf);
+        }
+        barrier();
+        p_gemm(G.down_exps, a, ey, kFf, kEmbd, kFf, kEmbd, offs, list, 1);
+        barrier();
+        const uint64_t y = ps(T * kEmbd), yc = ps(T * kEmbd), lout = pp();
+        {
+            Push p;
+            p.a[0] = ey; p.a[1] = wts; p.a[2] = y;
+            p.u[0] = kEmbd;
+            p_chunk(3, p, uint32_t(T) * kEmbd);
+        }
+        barrier();
+        p_conv(y, G.ffn_post_conv, slot, kConvOffFfn, yc, kEmbd, 0);
+        barrier();
+        p_ew(0, kEmbd, {h, yc, lout});
+        barrier();
+        p_louts.push_back(lout);
+        return lout;
+    }
+
+    void record_prefill() {
+        cmd = pcmd;
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        VK(vkBeginCommandBuffer(cmd, &bi));
+        stamp_begin();
+
+        pscr_used = 0;
+        const uint64_t e = ps(size_t(kChunk) * kEmbd), x0 = pp();
+        {
+            Push p;
+            p.a[0] = tok_embd.q; p.a[1] = tok_embd.s; p.a[2] = e;
+            p.u[0] = kEmbd;
+            p_row(4, p, kEmbd / 256, kChunk);
+        }
+        barrier();
+        p_rmsnorm({{e, x0, tok_norm.q}}, kEmbd, kEmbd, kEmbd, m.hp.rms_eps);
+        barrier();
+
+        const std::vector<Visit> sched = Model::schedule();
+        uint64_t x = x0, prelude = 0, bank_out = 0;
+        std::vector<uint64_t> blks, prelude_blocks, bank;
+        for (size_t vi = 0; vi < sched.size(); ++vi) {
+            const Visit & v = sched[vi];
+            pscr_used = 0;   // the previous visit's intermediates are dead (every dispatch is followed by a barrier)
+            const bool core = v.layer >= kLoopStart && v.layer < kLoopEnd;
+            if (core && v.layer == kLoopStart) {
+                if (v.pass == 0) {
+                    prelude = x;
+                    prelude_blocks = blks;
+                } else {
+                    bank.assign(blks.begin() + prelude_blocks.size() + 1, blks.end());
+                    bank_out = x;
+                    x = prelude;
+                    blks = prelude_blocks;
+                }
+            }
+            uint64_t msgs = 0;
+            if (core && v.pass > 0) {
+                std::vector<uint64_t> st = bank;
+                st.push_back(bank_out);
+                msgs = p_mix(st, L[v.layer].msg_query, kCtrl);
+                barrier();
+            }
+            x = p_layer(v, x, blks, msgs);
+        }
+
+        // only the chunk's last token goes through the output head: copy its rows out, then the decode kernels
+        pscr_used = 0;
+        std::vector<uint64_t> st = blks;
+        st.push_back(x);
+        INK_CHECK(st.size() <= 5, "engine: more than 5 states at the output");
+        std::vector<uint64_t> last(st.size());
+        {
+            Push p;
+            for (size_t i = 0; i < st.size(); ++i) { last[i] = ps(kEmbd); p.a[2 * i] = st[i]; p.a[2 * i + 1] = last[i]; }
+            p.u[0] = kEmbd; p.u[1] = uint32_t(st.size());
+            p_row(5, p, 1);
+        }
+        barrier();
+        const uint64_t hm = ps(kEmbd), hn = ps(kEmbd);
+        {
+            Push p;
+            for (size_t s = 0; s < last.size(); ++s) p.a[s] = last[s];
+            p.a[8] = output_res_query.q; p.a[9] = hm;
+            p.u[0] = uint32_t(last.size()); p.u[1] = kEmbd;
+            dispatch("mix", p, 1);
+        }
+        barrier();
+        rmsnorm({{hm, hn, output_norm.q}}, kEmbd, m.hp.rms_eps);
+        barrier();
+        gemv(output, hn, logits_addr, kEmbd, kVocab);
+        barrier();
+        ew(5, kVocab, {logits_addr}, {}, {m.hp.logit_softcap});
+
+        stamp();
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+        VK(vkEndCommandBuffer(cmd));
+        size_t kept = 0;
+        for (int b : arenas[arena_pp].blocks) kept += blocks[b].used;
+        std::fprintf(stderr, "engine: prefill recorded, chunks of %d tokens, %.0f MB kept streams\n", kChunk, kept / 1e6);
+    }
+
+    // run the prompt in chunks; logits gets the last token's
+    void prefill(const std::vector<int> & tokens, std::vector<float> & out) {
+        INK_CHECK(!tokens.empty(), "engine: empty prefill");
+        INK_CHECK(pos + int(tokens.size()) <= max_ctx, "engine: prompt does not fit the context");
+        for (size_t c0 = 0; c0 < tokens.size(); c0 += kChunk) {
+            const uint32_t n = uint32_t(std::min<size_t>(kChunk, tokens.size() - c0));
+            if (n < kBatchFrom) {   // a chunk has a fixed cost; below this the decode path is faster
+                for (uint32_t i = 0; i < n; ++i) step(tokens[c0 + i], out, {});
+                p_last_n = 0;
+                return;
+            }
+            const uint32_t head[4] = {uint32_t(pos), n, 0, 0};
+            std::memcpy(pstep_map, head, sizeof head);
+            for (uint32_t i = 0; i < n; ++i) {
+                INK_CHECK(tokens[c0 + i] >= 0 && tokens[c0 + i] < kVocab, "engine: token out of range");
+                const uint32_t t = uint32_t(tokens[c0 + i]);
+                std::memcpy(pstep_map + 16 + 4 * i, &t, 4);
+            }
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &pcmd;
+            VK(vkQueueSubmit(queue, 1, &si, fence));
+            VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+            VK(vkResetFences(dev, 1, &fence));
+            collect(1);
+            pos += int(n);
+            p_last_n = n;
+        }
+        out.assign(logits_map, logits_map + kVocab);
+    }
+
+    // the last chunk's per-visit layer outputs and expert ids, row by row
+    void prefill_debug(const Trace2 & tr) {
+        std::vector<float> buf(kEmbd);
+        for (size_t vi = 0; vi < p_louts.size(); ++vi) {
+            for (uint32_t t = 0; t < p_last_n; ++t) {
+                const uint8_t * lo = host_any(p_louts[vi]) + size_t(t) * kEmbd * 4;
+                std::memcpy(buf.data(), lo, kEmbd * 4);
+                tr("l_out", int(vi), int(t), buf.data(), kEmbd);
+                const uint8_t * id = host_any(p_ids[vi]) + size_t(t) * kExpertsUsed * 4;
+                float f[kExpertsUsed];
+                for (int k = 0; k < kExpertsUsed; ++k) { uint32_t u; std::memcpy(&u, id + 4 * k, 4); f[k] = float(u); }
+                tr("moe_ids", int(vi), int(t), f, kExpertsUsed);
+                tr("router", int(vi), int(t), reinterpret_cast<const float *>(host_any(p_router[vi]) + size_t(t) * kExperts * 4), kExperts);
+            }
+        }
+    }
+
+    const uint8_t * host_any(uint64_t addr) {
+        for (const Block & B : blocks) if (B.map && addr >= B.addr && addr < B.addr + B.size) return B.map + (addr - B.addr);
+        fail("engine: address is not host-visible");
     }
 
     // the host pointer of an activation address (inside some act block)
@@ -733,6 +1292,10 @@ struct Engine::Impl {
         init_weights();
         init_state();
         record();
+        arena_pp = new_arena(t_sys, size_t(1) << 30);
+        pscr_cap = size_t(1) << 30;
+        pscr_base = blocks[new_block(t_sys, pscr_cap)].addr;
+        record_prefill();
         std::fprintf(stderr, "engine: recorded %zu traced intermediates; KV for %d positions\n", traces.size(), max_ctx);
     }
 
@@ -751,10 +1314,11 @@ struct Engine::Impl {
         std::memcpy(step_map, &s, sizeof s);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
+        si.pCommandBuffers = &dcmd;
         VK(vkQueueSubmit(queue, 1, &si, fence));
         VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         VK(vkResetFences(dev, 1, &fence));
+        collect(0);
         out.assign(logits_map, logits_map + kVocab);
         if (tr) {
             std::vector<float> buf;
@@ -782,6 +1346,7 @@ struct Engine::Impl {
             vkDestroyBuffer(dev, b.buf, nullptr);
             vkFreeMemory(dev, b.mem, nullptr);
         }
+        for (VkQueryPool q : qpool) if (q) vkDestroyQueryPool(dev, q, nullptr);
         vkDestroyFence(dev, fence, nullptr);
         vkDestroyCommandPool(dev, pool, nullptr);
         vkDestroyDevice(dev, nullptr);
@@ -789,9 +1354,12 @@ struct Engine::Impl {
     }
 };
 
-Engine::Engine(const Model & m, int max_ctx) : impl_(std::make_unique<Impl>(m, max_ctx)) { impl_->init(); }
+Engine::Engine(const Model & m, int max_ctx, bool profile) : impl_(std::make_unique<Impl>(m, max_ctx, profile)) { impl_->init(); }
+void Engine::report() { impl_->report(); }
 Engine::~Engine() = default;
 void Engine::reset() { impl_->reset(); }
 void Engine::step(int token, std::vector<float> & logits, const Trace & trace) { impl_->step(token, logits, trace); }
+void Engine::prefill(const std::vector<int> & tokens, std::vector<float> & logits) { impl_->prefill(tokens, logits); }
+void Engine::prefill_debug(const Trace2 & tr) { impl_->prefill_debug(tr); }
 
 } // namespace ink

@@ -2,10 +2,11 @@
 // Decode attention for one query position, a workgroup a head:
 //   s_j = q.k_j / sqrt(d) + (table[min(dist_j, extent)] - sink),  table[d] = rel_bias[d] . r_h (0 at d = extent)
 //   out = sum_j exp(s_j) v_j / (sum_j exp(s_j) + exp(0))           a zero sink logit
-// Keys: positions 0..pos, or the last `window` of them for SWA layers (stored in a ring).
+// Keys: positions 0..pos, or the last `window` of them for SWA layers (stored in a ring of u3 rows, longer than
+// the window so a prompt chunk can write ahead of its own earliest query's keys).
 //   a0 q [24][128]  a1 r [24][16]  a2 sinks [24]  a3 rel_bias [1024][16]  a4 K cache  a5 V cache
 //   a6 out [24][128]  a7 score scratch [24][u1]  a8 step
-//   u0 SWA window (0 = full)  u1 scratch stride  u2 heads per kv head  f0 kq scale
+//   u0 SWA window (0 = full)  u1 scratch stride  u2 heads per kv head  u3 ring rows (0 = linear)  f0 kq scale
 #include "common.glsl"
 
 layout(local_size_x = 256) in;
@@ -68,7 +69,7 @@ void main() {
     float mx = 0.0;   // the sink logit
     for (uint j = tid; j < n; j += 256u) {
         const uint p = lo + j;
-        const uint row = win != 0 ? p % win : p;
+        const uint row = pc.u[3] != 0u ? p % pc.u[3] : p;
         const uint base = (row * KVW + g * D) / 4u;
         float dot_ = 0.0;
         for (uint k = 0; k < D / 4u; ++k) dot_ += dot(vec4(kc.v[base + k]), qsh[k]);
@@ -95,7 +96,7 @@ void main() {
     float o = 0.0;
     for (uint j = half_; j < n; j += 2u) {
         const uint p = lo + j;
-        const uint row = win != 0 ? p % win : p;
+        const uint row = pc.u[3] != 0u ? p % pc.u[3] : p;
         o += sc.v[j] * float(vc.v[row * KVW + g * D + i]);
     }
     osum[half_][i] = o;

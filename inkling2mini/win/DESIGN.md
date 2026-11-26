@@ -47,6 +47,14 @@ experiments land, and the revision is recorded here.
 7. **Specialised.** Every shape is a compile-time constant (`model.h`). A file with other shapes, another
    architecture or a varying loop is refused at load, never guessed at.
 8. **Text only for now.** No vision, no drafter.
+9. **Prompts in chunks of 512, one recorded command buffer a chunk** (M3). Matmuls are GEMMs, so each weight is read
+   once a chunk. Experts run as one GEMM per expert over the tokens routed to it. Attention is a tiled
+   online-softmax kernel. The SWA caches are rings of 1,024 + 512 rows, so a chunk never overwrites keys its own
+   first query still needs. Only the chunk's last token goes through the output head. Chunks under 4 tokens use the
+   decode path, which is faster there.
+10. **Prompt GEMMs on the matrix units, in f16.** Quantised weights are dequantised to f16 and multiplied on the
+    cooperative-matrix (WMMA) units with f32 accumulation. The router and loop controllers stay in f32 FMA: they're
+    small, and the router has near-ties (below). Decode stays f32 throughout.
 
 ## Milestones
 
@@ -55,12 +63,18 @@ experiments land, and the revision is recorded here.
 | M0 | GGUF reader, model binding, CPU reference; greedy-identical to llama.cpp | **done** 2026-11-26 |
 | M1 | GPU engine, decode path, the CPU reference's numbers to 1e-4 | **done** 2026-11-26: 3e-5, 38.8 tok/s |
 | M2 | Long context: past the 1,024 window and extent, greedy-identical to llama.cpp | **done** 2026-11-26 at 2,955 tokens |
-| M3 | Batched prompt processing (GEMM over a chunk of tokens, chunked attention), target ≥ 500 tok/s | next |
-| M4 | Decode toward the floor: fewer barriers, fused small ops, split-K attention for long contexts | |
+| M3 | Batched prompt processing (GEMM over a chunk of tokens, chunked attention), target ≥ 500 tok/s | **done** 2026-11-26 at **435 tok/s** (2,955 tokens), greedy-identical to llama.cpp; the last 15% to target moves to M4 |
+| M4 | Decode toward the floor: fewer barriers, fused small ops, split-K attention for long contexts (30% of a token at 1.5k); prompt GEMM occupancy and GQA-shared prompt attention | |
+| M4b | The official NVFP4 checkpoint (safetensors, FP4 E2M1 + FP8 scales) beside the GGUF, both profiled | |
 | M5 | Tokenizer (the `inkling2` pre-tokenizer and BPE merges) and the chat template, in the engine | |
 | M6 | An OpenAI-compatible server on mss1, reachable from the tailnet | |
 
 ## Risks and open questions
+
+- **Router near-ties.** The top-8 choice has gaps as small as 1e-6 ([E9](docs/experiments.md)). Any change to
+  summation order (GEMV vs GEMM, f32 vs f16, another library) flips some experts, so two correct implementations
+  diverge after a few hundred tokens. Logits are only comparable op by op on short prompts. Past that, the test
+  is greedy agreement and top-k closeness against llama.cpp.
 
 - **How close to the model's true outputs.** llama.cpp is the only outside reference here, and it quantises activations
   on CPU. At 2,955 tokens the two agree on every greedy token, but their top-5 log-probabilities differ by 0.28 nats on

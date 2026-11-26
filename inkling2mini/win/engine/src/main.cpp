@@ -2,6 +2,9 @@
 //
 //   inkling --model M.gguf --tokens 1,2,3 [--n 32] [--backend gpu|cpu] [--top 5] [--json out.json] [--ctx 4096]
 //   inkling --model M.gguf --check --tokens 1,2,3 [--n 4]      GPU against the CPU reference, op by op
+//   inkling --model M.gguf --check-prefill --tokens-file F [--n 8]   batched prefill against one token at a time
+//
+// The GPU backend runs the prompt in batched chunks; --serial runs it one token at a time instead.
 //
 // Greedy decoding. --json writes, per generated position, the chosen token and the top log-probabilities,
 // for ref/compare.py to set beside llama.cpp's.
@@ -23,7 +26,7 @@ namespace {
 struct Args {
     std::string model, json, tokens, tokens_file, backend = "gpu";
     int n = 32, top = 5, ctx = 4096;
-    bool check = false, quiet = false;
+    bool check = false, check_prefill = false, quiet = false, serial = false, profile = false;
 };
 
 Args parse(int argc, char ** argv) {
@@ -43,6 +46,9 @@ Args parse(int argc, char ** argv) {
         else if (k == "--json") a.json = next();
         else if (k == "--backend") a.backend = next();
         else if (k == "--check") a.check = true;
+        else if (k == "--check-prefill") a.check_prefill = true;
+        else if (k == "--serial") a.serial = true;
+        else if (k == "--profile") a.profile = true;
         else if (k == "--quiet") a.quiet = true;
         else fail("unknown argument " + k);
     }
@@ -137,6 +143,96 @@ int run_check(const Model & m, const Args & a, const std::vector<int> & prompt) 
     return worst < 1e-2 ? 0 : 1;
 }
 
+double rel_err(const std::vector<float> & a, const std::vector<float> & ref) {
+    double num = 0, den = 0;
+    for (size_t i = 0; i < ref.size(); ++i) { num += double(a[i] - ref[i]) * (a[i] - ref[i]); den += double(ref[i]) * ref[i]; }
+    return std::sqrt(num / std::max(den, 1e-30));
+}
+
+int argmax(const std::vector<float> & v) { return int(std::max_element(v.begin(), v.end()) - v.begin()); }
+
+// batched prefill against one token at a time, on the same engine: the prompt's last logits, then n greedy
+// decode steps after each (which checks the KV, ring and convolution state the prefill leaves behind)
+int run_check_prefill(const Model & m, const Args & a, const std::vector<int> & prompt) {
+    Engine eng(m, a.ctx);
+    std::vector<float> lb, ls;
+    std::vector<std::vector<float>> after_b, after_s;
+    double t0 = now_s();
+    eng.prefill(prompt, lb);
+    const double tb = now_s() - t0;
+    std::vector<float> l = lb;
+    for (int i = 0; i < a.n; ++i) { after_b.push_back(l); eng.step(argmax(l), l); }
+
+    // the batched path's streams, to set beside the serial path's
+    std::map<std::string, std::vector<float>> bvals;
+    const bool one_chunk = prompt.size() <= 512;
+    if (one_chunk) {
+        eng.prefill_debug([&](const char * name, int vi, int row, const float * d, int n) {
+            bvals[std::string(name) + "@" + std::to_string(vi) + "#" + std::to_string(row)].assign(d, d + n);
+        });
+    }
+    std::vector<std::string> first_bad;
+    std::map<std::string, std::vector<float>> srouter;
+    const std::vector<Visit> sched = Model::schedule();
+    eng.reset();
+    t0 = now_s();
+    for (size_t t = 0; t < prompt.size(); ++t) {
+        if (!one_chunk) { eng.step(prompt[t], ls); continue; }
+        eng.step(prompt[t], ls, [&](const char * name, int vi, const float * d, int n) {
+            const std::string nm = name;
+            if (nm == "router") { srouter[std::to_string(vi) + "#" + std::to_string(t)].assign(d, d + n); return; }
+            if (nm != "l_out" && nm != "moe_ids") return;
+            const std::string k = nm + "@" + std::to_string(vi) + "#" + std::to_string(t);
+            auto it = bvals.find(k);
+            if (it == bvals.end()) return;
+            const std::vector<float> ref(d, d + n);
+            const double e = nm == "moe_ids" ? (std::vector<float>(d, d + n) == it->second ? 0.0 : 1.0) : rel_err(it->second, ref);
+            if (e > 1e-3 && first_bad.size() < 16) {
+                char buf[160];
+                std::snprintf(buf, sizeof buf, "token %zu visit %d %s: %.3e", t, vi, name, e);
+                std::string line = buf;
+                if (nm == "moe_ids") {
+                    line += "  batched";
+                    for (float f : it->second) line += " " + std::to_string(int(f));
+                    line += "  serial";
+                    for (float f : ref) line += " " + std::to_string(int(f));
+                    // the selection score (sigmoid + bias) of the experts the two paths disagree on, in both paths
+                    const std::string rk = std::to_string(vi) + "#" + std::to_string(t);
+                    const std::vector<float> & rb = bvals["router@" + rk];
+                    const std::vector<float> & rs = srouter[rk];
+                    const W & bias = m.layers[sched[vi].layer].exp_probs_b;
+                    const float * bp = bias ? reinterpret_cast<const float *>(bias.t->data) : nullptr;
+                    auto sel = [&](const std::vector<float> & r, int e) { return 1.0 / (1.0 + std::exp(-double(r[e]))) + (bp ? bp[e] : 0.0); };
+                    for (int e : {int(it->second[7]), int(ref[7])}) {
+                        char b2[128];
+                        std::snprintf(b2, sizeof b2, "\n      expert %3d: score batched %.9f serial %.9f", e, sel(rb, e), sel(rs, e));
+                        line += b2;
+                    }
+                }
+                first_bad.push_back(line);
+            }
+        });
+    }
+    const double ts = now_s() - t0;
+    for (const std::string & b : first_bad) std::printf("  diverges: %s\n", b.c_str());
+    l = ls;
+    for (int i = 0; i < a.n; ++i) { after_s.push_back(l); eng.step(argmax(l), l); }
+
+    std::printf("prompt %zu tokens: batched %.2f s (%.1f tok/s), serial %.2f s (%.1f tok/s)\n", prompt.size(), tb,
+                prompt.size() / tb, ts, prompt.size() / ts);
+    double worst = 0;
+    int same = 0;
+    for (int i = 0; i < a.n; ++i) {
+        const double e = rel_err(after_b[i], after_s[i]);
+        worst = std::max(worst, e);
+        const int ab = argmax(after_b[i]), as = argmax(after_s[i]);
+        same += ab == as;
+        std::printf("  step %d: logits rel err %.3e, argmax batched %d serial %d%s\n", i, e, ab, as, ab == as ? "" : "  <-- differs");
+    }
+    std::printf("worst %.3e, %d/%d argmax equal\n", worst, same, a.n);
+    return worst < 1e-2 ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -158,6 +254,7 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "model mapped in %.2f s, %zu tensors\n", now_s() - t0, m.file().tensors().size());
 
         if (a.check) return run_check(m, a, prompt);
+        if (a.check_prefill) return run_check_prefill(m, a, prompt);
 
         std::unique_ptr<ThreadPool> pool;
         std::unique_ptr<CpuRef> ref;
@@ -167,7 +264,7 @@ int main(int argc, char ** argv) {
             pool = std::make_unique<ThreadPool>();
             ref = std::make_unique<CpuRef>(m, a.ctx, *pool);
         } else {
-            eng = std::make_unique<Engine>(m, a.ctx);
+            eng = std::make_unique<Engine>(m, a.ctx, a.profile);
         }
         std::fprintf(stderr, "%s backend ready in %.2f s\n", a.backend.c_str(), now_s() - t0);
 
@@ -176,7 +273,8 @@ int main(int argc, char ** argv) {
 
         // prompt
         t0 = now_s();
-        for (size_t i = 0; i < prompt.size(); ++i) step(prompt[i]);
+        if (eng && !a.serial) eng->prefill(prompt, logits);
+        else for (size_t i = 0; i < prompt.size(); ++i) step(prompt[i]);
         const double t_prompt = now_s() - t0;
 
         std::vector<int> out;
@@ -197,6 +295,7 @@ int main(int argc, char ** argv) {
                      prompt.size(), t_prompt, prompt.size() / t_prompt, out.size(), t_gen,
                      out.size() > 1 ? (out.size() - 1) / t_gen : 0.0);
 
+        if (eng && a.profile) eng->report();
         if (!a.json.empty()) {
             std::ofstream f(a.json);
             f << "{\"backend\":\"" << a.backend << "\",\"prompt\":[";

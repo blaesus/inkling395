@@ -6,7 +6,7 @@ self-contained, with its own engine, tools and docs, and its README is its index
 
 | Configuration | Model | Box | State |
 |---|---|---|---|
-| [inkling2mini/win](inkling2mini/win/) ([how to use](inkling2mini/win/README.md#how-to-use)) | Inkling 2 Mini, text, from ggml-org's IQ4_NL GGUF | `mss1`, Radeon 8060S through Vulkan, Windows 11 | **decode working (2026-11-26)**: greedy-identical to llama.cpp to 2,955 tokens, 38.8 tok/s decode (llama.cpp CPU 10.3); prompt processing still one token at a time |
+| [inkling2mini/win](inkling2mini/win/) ([how to use](inkling2mini/win/README.md#how-to-use)) | Inkling 2 Mini, text, from ggml-org's IQ4_NL GGUF | `mss1`, Radeon 8060S through Vulkan, Windows 11 | **working (2026-11-26)**: greedy-identical to llama.cpp to 2,955 tokens; 38.8 tok/s decode, 435 tok/s prompt (llama.cpp CPU: 10.3 and 71.6) |
 
 Where to read, inside a configuration:
 

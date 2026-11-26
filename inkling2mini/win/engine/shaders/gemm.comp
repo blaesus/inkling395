@@ -1,0 +1,132 @@
+#version 460
+// Y[col][row] = W_e[row] . X[xrow(col)] for a chunk of tokens, a 64-row x 64-column tile a workgroup, K in blocks of 32
+// staged through shared memory as f32 (weights dequantised on the way in). Each thread computes 4 rows x 4 columns.
+// Dense (a4 = 0): the columns are the chunk's tokens 0..n-1 (n from the prompt step).
+// Experts (a4 != 0): workgroup z is expert e; its columns are the list entries offs[e]..offs[e+1]-1, each entry
+//   t * 8 + k; X row = entry / 8 (u4 = 0) or entry (u4 = 1), Y row = entry.
+// FMT as gemv: 0 f32, 1 Q8_0 (int8 quants, f16 scales), 2 IQ4_NL (nibble bytes, f16 scales).
+//   a0 quants  a1 scales  a2 X  a3 Y  a4 offs  a5 list  a6 quant bytes per expert  a7 scale bytes per expert  a8 pstep
+//   u0 n_in  u1 n_out  u2 X row stride (floats)  u3 Y row stride (floats)  u4 X row select
+#include "common.glsl"
+#include "pstep.glsl"
+
+layout(constant_id = 0) const uint FMT = 1;
+layout(local_size_x = 256) in;
+
+shared float Ws[32][64];
+shared float Xs[32][64];
+shared uint xrow[64];
+shared uint yrow[64];
+shared float lut[16];
+
+const uint NONE = 0xffffffffu;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tx = tid & 15u;          // column group: columns tx*4 .. tx*4+3
+    const uint ty = tid >> 4;           // row group: rows ty*4 .. ty*4+3
+    const uint row0 = gl_WorkGroupID.x * 64u;
+    const uint c0 = gl_WorkGroupID.y * 64u;
+    const uint n_in = pc.u[0];
+    const uint n_out = pc.u[1];
+    const bool experts = pc.a[4] != 0;
+    const uint e = experts ? gl_WorkGroupID.z : 0u;
+
+    uint base = 0u, count;
+    if (experts) {
+        U32 offs = U32(pc.a[4]);
+        base = offs.v[e];
+        count = offs.v[e + 1u] - base;
+    } else {
+        count = PStep(pc.a[8]).n;
+    }
+    if (c0 >= count) return;            // uniform across the workgroup
+
+    if (tid < 64u) {
+        const uint c = c0 + tid;
+        if (c < count) {
+            const uint entry = experts ? U32(pc.a[5]).v[base + c] : c;
+            xrow[tid] = (experts && pc.u[4] == 0u) ? entry / 8u : entry;
+            yrow[tid] = entry;
+        } else {
+            xrow[tid] = NONE;
+            yrow[tid] = NONE;
+        }
+    }
+    if (FMT == 2 && tid < 16u) {
+        const float kv[16] = float[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+        lut[tid] = kv[tid];
+    }
+    barrier();
+
+    const uint64_t qbase = pc.a[0] + uint64_t(e) * pc.a[6];
+    const uint64_t sbase = pc.a[1] + uint64_t(e) * pc.a[7];
+    const uint nb = n_in / 32u;
+    const uint lr = tid >> 2;           // the row (of W) or column (of X) this thread loads
+    const uint part = tid & 3u;         // elements part*8 .. part*8+7 of the block
+    const uint wr = row0 + lr;
+    const uint xr = xrow[lr];
+
+    float acc[4][4];
+    for (uint i = 0; i < 4u; ++i) for (uint j = 0; j < 4u; ++j) acc[i][j] = 0.0;
+
+    for (uint kb = 0; kb < nb; ++kb) {
+        float w8[8];
+        if (wr < n_out) {
+            if (FMT == 0) {
+                V4 w = V4(qbase + (uint64_t(wr) * n_in + kb * 32u + part * 8u) * 4ul);
+                const vec4 a = w.v[0], b = w.v[1];
+                w8[0] = a.x; w8[1] = a.y; w8[2] = a.z; w8[3] = a.w; w8[4] = b.x; w8[5] = b.y; w8[6] = b.z; w8[7] = b.w;
+            } else if (FMT == 1) {
+                U32 q = U32(qbase + uint64_t(wr) * n_in + kb * 32u + part * 8u);
+                const float d = float(H16(sbase).v[wr * nb + kb]);
+                const vec4 a = vec4(unpack8(int(q.v[0]))), b = vec4(unpack8(int(q.v[1])));
+                w8[0] = d * a.x; w8[1] = d * a.y; w8[2] = d * a.z; w8[3] = d * a.w;
+                w8[4] = d * b.x; w8[5] = d * b.y; w8[6] = d * b.z; w8[7] = d * b.w;
+            } else {
+                U32 q = U32(qbase + uint64_t(wr) * nb * 16ul + kb * 16u + (part & 1u) * 8u);
+                const float d = float(H16(sbase).v[wr * nb + kb]);
+                const uint sh = part >= 2u ? 4u : 0u;
+                const uint q0 = q.v[0], q1 = q.v[1];
+                for (uint i = 0; i < 4u; ++i) {
+                    w8[i]      = d * lut[(q0 >> (8u * i + sh)) & 15u];
+                    w8[4u + i] = d * lut[(q1 >> (8u * i + sh)) & 15u];
+                }
+            }
+        } else {
+            for (uint i = 0; i < 8u; ++i) w8[i] = 0.0;
+        }
+        for (uint i = 0; i < 8u; ++i) Ws[part * 8u + i][lr] = w8[i];
+
+        if (xr != NONE) {
+            V4 x = V4(pc.a[2] + (uint64_t(xr) * pc.u[2] + kb * 32u + part * 8u) * 4ul);
+            const vec4 a = x.v[0], b = x.v[1];
+            Xs[part * 8u + 0u][lr] = a.x; Xs[part * 8u + 1u][lr] = a.y; Xs[part * 8u + 2u][lr] = a.z; Xs[part * 8u + 3u][lr] = a.w;
+            Xs[part * 8u + 4u][lr] = b.x; Xs[part * 8u + 5u][lr] = b.y; Xs[part * 8u + 6u][lr] = b.z; Xs[part * 8u + 7u][lr] = b.w;
+        } else {
+            for (uint i = 0; i < 8u; ++i) Xs[part * 8u + i][lr] = 0.0;
+        }
+        barrier();
+        for (uint k = 0; k < 32u; ++k) {
+            const vec4 w = vec4(Ws[k][ty * 4u], Ws[k][ty * 4u + 1u], Ws[k][ty * 4u + 2u], Ws[k][ty * 4u + 3u]);
+            const vec4 x = vec4(Xs[k][tx * 4u], Xs[k][tx * 4u + 1u], Xs[k][tx * 4u + 2u], Xs[k][tx * 4u + 3u]);
+            for (uint i = 0; i < 4u; ++i) {
+                acc[i][0] += w[i] * x.x;
+                acc[i][1] += w[i] * x.y;
+                acc[i][2] += w[i] * x.z;
+                acc[i][3] += w[i] * x.w;
+            }
+        }
+        barrier();
+    }
+
+    for (uint j = 0; j < 4u; ++j) {
+        const uint yr = yrow[tx * 4u + j];
+        if (yr == NONE) continue;
+        F32 y = F32(pc.a[3] + uint64_t(yr) * pc.u[3] * 4ul);
+        for (uint i = 0; i < 4u; ++i) {
+            const uint r = row0 + ty * 4u + i;
+            if (r < n_out) y.v[r] = acc[i][j];
+        }
+    }
+}
