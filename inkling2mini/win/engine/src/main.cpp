@@ -3,6 +3,7 @@
 //   inkling --model M.gguf --tokens 1,2,3 [--n 32] [--backend gpu|cpu] [--top 5] [--json out.json] [--ctx 4096]
 //   inkling --model M.gguf --check --tokens 1,2,3 [--n 4]      GPU against the CPU reference, op by op
 //   inkling --model M.gguf --check-prefill --tokens-file F [--n 8]   batched prefill against one token at a time
+//   inkling --model DIR --spec DIR/mtp.safetensors ...         speculative decoding with the official drafter
 //
 // The GPU backend runs the prompt in batched chunks; --serial runs it one token at a time instead.
 // --model takes a GGUF file or the official checkpoint's directory; --nvfp4-as-mxfp4 (official only) requantises
@@ -13,6 +14,7 @@
 // for ref/compare.py to set beside llama.cpp's.
 #include "common.h"
 #include "cpu_ref.h"
+#include "draft.h"
 #include "engine.h"
 #include "model.h"
 #include "vocab.h"
@@ -29,8 +31,13 @@ namespace {
 
 struct Args {
     std::string model, json, tokens, tokens_file, backend = "gpu";
+    std::string draft;      // --draft-eval mtp.safetensors: measure the drafter's acceptance (draft.h)
+    std::string spec;       // --spec mtp.safetensors: speculative decoding with the drafter and the verify pass
     std::string routes;     // --routes FILE: each generated token's 8 expert ids at every visit, a line a token
     int n = 32, top = 5, ctx = 4096;
+    int spec_width = 4;     // --spec-width W: tokens a verify pass takes (the anchor and W - 1 drafts), 2 to 8
+    bool draft_cpu = false; // --draft-cpu: the drafter on the CPU (draft.cpp, the reference) instead of the GPU
+    bool draft_compare = false;   // --draft-compare: both drafters; the GPU's drafts are used, the CPU's compared
     bool check = false, check_prefill = false, quiet = false, serial = false, profile = false;
     OfficialOptions off;    // --nvfp4-as-mxfp4, --dense-q8 (gguf.h)
 };
@@ -51,6 +58,11 @@ Args parse(int argc, char ** argv) {
         else if (k == "--ctx") a.ctx = std::stoi(next());
         else if (k == "--json") a.json = next();
         else if (k == "--routes") a.routes = next();
+        else if (k == "--draft-eval") a.draft = next();
+        else if (k == "--spec") a.spec = next();
+        else if (k == "--spec-width") a.spec_width = std::stoi(next());
+        else if (k == "--draft-cpu") a.draft_cpu = true;
+        else if (k == "--draft-compare") a.draft_compare = true;
         else if (k == "--backend") a.backend = next();
         else if (k == "--check") a.check = true;
         else if (k == "--check-prefill") a.check_prefill = true;
@@ -244,6 +256,197 @@ int run_check_prefill(const Model & m, const Args & a, const std::vector<int> & 
 
 } // namespace
 
+// Speculative decoding, measured: the GPU runs the target one token at a time (traced, for the drafter's
+// features), and at each point where greedy speculative decoding would draft, the CPU drafter drafts 7 tokens; the
+// target's own greedy tokens then decide how many it accepts. The text is plain greedy decoding's by
+// construction; what is counted is the accepted drafts a step, so the steps a verify-everything engine would take.
+int run_draft_eval(const Model & m, const Args & a, const std::vector<int> & prompt) {
+    ThreadPool pool;
+    Engine eng(m, a.ctx);
+    CpuDraft dr(m, a.draft, a.ctx, pool);
+    std::vector<float> taps(size_t(kDraftTaps) * kEmbd), logits;
+    auto feed = [&](int tok, int pos) {
+        eng.step(tok, logits, [&](const char * name, int vi, const float * d, int n) {
+            if (std::strcmp(name, "visit_in") == 0) {
+                for (int t = 0; t < kDraftTaps - 1; ++t)
+                    if (vi == kDraftTapVisits[t]) std::copy(d, d + n, taps.begin() + size_t(t) * kEmbd);
+            } else if (std::strcmp(name, "result_norm") == 0) {
+                std::copy(d, d + n, taps.begin() + size_t(kDraftTaps - 1) * kEmbd);
+            }
+        });
+        dr.commit(pos, taps.data());
+    };
+    double t0 = now_s();
+    for (size_t i = 0; i < prompt.size(); ++i) feed(prompt[i], int(i));
+    std::fprintf(stderr, "prompt %zu tokens, traced, in %.1f s\n", prompt.size(), now_s() - t0);
+    int P = int(prompt.size());
+    int anchor = argmax(logits);
+    std::vector<int> out{anchor}, hist(kDraftBlock, 0);
+    int steps = 0;
+    double t_draft = 0;
+    while (int(out.size()) < a.n && uint32_t(anchor) != m.hp.eos) {
+        t0 = now_s();
+        const std::vector<int> d = dr.draft(anchor, P);
+        t_draft += now_s() - t0;
+        feed(anchor, P);
+        int g = argmax(logits), k = 0;
+        while (k < kDraftBlock - 1 && g == d[k] && uint32_t(g) != m.hp.eos) {
+            out.push_back(g);
+            feed(g, P + 1 + k);
+            g = argmax(logits);
+            ++k;
+        }
+        ++hist[k];
+        ++steps;
+        P += k + 1;
+        anchor = g;
+        out.push_back(g);
+        if (!a.quiet) {
+            std::string sd;
+            for (int j = 0; j < kDraftBlock - 1; ++j) sd += (j < k ? '+' : j == k ? 'x' : '.');
+            std::printf("step %3d: accepted %d %s\n", steps, k, sd.c_str());
+            std::fflush(stdout);
+        }
+    }
+    int acc = 0;
+    for (int k = 0; k < kDraftBlock; ++k) acc += k * hist[k];
+    std::printf("%d steps, %zu tokens: %.2f accepted drafts a step, %.2f tokens a step; drafting %.0f ms a step (CPU)\n",
+                steps, out.size(), double(acc) / steps, double(out.size()) / steps, 1e3 * t_draft / steps);
+    std::printf("accepted:");
+    for (int k = 0; k < kDraftBlock; ++k) std::printf(" %d:%d", k, hist[k]);
+    std::printf("\n");
+    if (!a.json.empty()) {
+        std::ofstream f(a.json);
+        f << "{\"tokens\": [";
+        for (size_t i = 0; i < out.size(); ++i) f << (i ? ", " : "") << out[i];
+        f << "]}\n";
+    }
+    return 0;
+}
+
+// Speculative decoding: the drafter proposes 7 tokens after the last one; the target verifies the 8 as one
+// block (Engine::verify) and keeps the longest prefix its own greedy choices agree with, plus its choice after
+// that. The output is the target's greedy decoding (up to the verify pass's own rounding).
+int run_spec(const Model & m, const Args & a, const Vocab & vocab, const std::vector<int> & prompt) {
+    ThreadPool pool;
+    Engine eng(m, a.ctx, a.profile, a.draft_cpu ? std::string() : a.spec);
+    std::unique_ptr<CpuDraft> cdr;
+    if (a.draft_cpu || a.draft_compare) cdr = std::make_unique<CpuDraft>(m, a.spec, a.ctx, pool);
+    std::vector<int> agree(kDraftBlock, 0);   // --draft-compare: steps whose first k drafts are the same
+    Engine::Taps commit;
+    if (cdr) commit = [&](int pos, const float * taps) { cdr->commit(pos, taps); };
+    std::vector<float> logits;
+    double t0 = now_s();
+    eng.prefill(prompt, logits, commit);
+    const double t_prompt = now_s() - t0;
+    const bool want_top = !a.json.empty();
+    std::vector<int> out{argmax(logits)};
+    std::vector<std::vector<Top>> tops;
+    if (want_top) tops.push_back(top_k(logits, std::max(1, a.top)));
+    if (!a.quiet) { std::printf("%s", vocab.piece(out[0]).c_str()); std::fflush(stdout); }
+    int P = int(prompt.size());
+    const int W = a.spec_width;
+    INK_CHECK(W >= 2 && W <= kDraftBlock, "--spec-width takes 2 to 8");
+    std::vector<int> hist(kDraftBlock, 0), am;
+    double t_draft = 0, t_verify = 0;
+    int steps = 0;
+    t0 = now_s();
+    while (int(out.size()) < a.n && uint32_t(out.back()) != m.hp.eos) {
+        const int anchor = out.back();
+        double t1 = now_s();
+        std::vector<int> d;
+        if (a.draft_compare) {
+            eng.draft(anchor, W, d);
+            const std::vector<int> c = cdr->draft(anchor, P);
+            int same = 0;
+            while (same < W - 1 && c[same] == d[same]) ++same;
+            ++agree[same];
+            std::vector<float> gh;
+            eng.draft_hidden(gh);
+            const std::vector<float> & ch = cdr->last_hidden();
+            std::string rows;
+            for (int r = 0; r < kDraftBlock; ++r) {
+                double e = 0, n2 = 0;
+                for (int i = 0; i < kEmbd; ++i) {
+                    const double x = gh[size_t(r) * kEmbd + i] - ch[size_t(r) * kEmbd + i];
+                    e += x * x;
+                    n2 += double(ch[size_t(r) * kEmbd + i]) * ch[size_t(r) * kEmbd + i];
+                }
+                char b[32];
+                std::snprintf(b, sizeof b, " %.1e", std::sqrt(e / n2));
+                rows += b;
+            }
+            std::fprintf(stderr, "draft step %d: same for %d; h rel err by row%s", steps, same, rows.c_str());
+            if (same < W - 1) {
+                const std::vector<float> & L = cdr->last_logits(same);
+                std::fprintf(stderr, "; at %d the CPU's logits: its %d %.3f, the GPU's %d %.3f", same, c[same],
+                             L[size_t(c[same])], d[same], L[size_t(d[same])]);
+            }
+            std::fprintf(stderr, "\n");
+        } else if (cdr) {
+            d = cdr->draft(anchor, P);
+        } else {
+            eng.draft(anchor, W, d);
+        }
+        t_draft += now_s() - t1;
+        std::vector<int> block{anchor};
+        block.insert(block.end(), d.begin(), d.begin() + (W - 1));
+        d.resize(W - 1);
+        t1 = now_s();
+        eng.verify(block, am);
+        t_verify += now_s() - t1;
+        int k = 0;   // drafts accepted
+        while (k < W - 1 && am[k] == d[k] && uint32_t(am[k]) != m.hp.eos) ++k;
+        eng.accept(k + 1, commit);
+        P += k + 1;
+        ++hist[k];
+        ++steps;
+        for (int j = 0; j <= k && int(out.size()) < a.n; ++j) {
+            out.push_back(am[j]);
+            if (want_top) {
+                const float * l = eng.verify_logits(j);
+                tops.push_back(top_k(std::vector<float>(l, l + kVocab), std::max(1, a.top)));
+            }
+            if (!a.quiet) { std::printf("%s", vocab.piece(am[j]).c_str()); std::fflush(stdout); }
+            if (uint32_t(am[j]) == m.hp.eos) break;
+        }
+    }
+    const double t_gen = now_s() - t0;
+    if (!a.quiet) std::printf("\n");
+    int acc = 0;
+    for (int k = 0; k < kDraftBlock; ++k) acc += k * hist[k];
+    std::fprintf(stderr, "prompt %zu tokens in %.2f s (%.1f tok/s); generated %zu in %.2f s (%.1f tok/s)\n",
+                 prompt.size(), t_prompt, prompt.size() / t_prompt, out.size(), t_gen,
+                 out.size() > 1 ? (out.size() - 1) / t_gen : 0.0);
+    std::fprintf(stderr, "speculative: %d steps, %.2f drafts accepted a step; drafting %.1f ms, verify %.1f ms a step\n",
+                 steps, steps ? double(acc) / steps : 0.0, steps ? 1e3 * t_draft / steps : 0.0,
+                 steps ? 1e3 * t_verify / steps : 0.0);
+    std::fprintf(stderr, "accepted:");
+    for (int k = 0; k < kDraftBlock; ++k) std::fprintf(stderr, " %d:%d", k, hist[k]);
+    std::fprintf(stderr, "\n");
+    if (a.draft_compare) {
+        std::fprintf(stderr, "GPU and CPU drafts the same for the first k:");
+        for (int k = 0; k < kDraftBlock; ++k) std::fprintf(stderr, " %d:%d", k, agree[k]);
+        std::fprintf(stderr, "\n");
+    }
+    if (a.profile) eng.report();
+    if (!a.json.empty()) {
+        std::ofstream f(a.json);
+        f << "{\"backend\":\"spec\",\"prompt\":[";
+        for (size_t i = 0; i < prompt.size(); ++i) f << (i ? "," : "") << prompt[i];
+        f << "],\"tokens\":[";
+        for (size_t i = 0; i < out.size(); ++i) f << (i ? "," : "") << out[i];
+        f << "],\"text\":\"" << json_escape(vocab.decode(out)) << "\",\"top\":[";
+        for (size_t i = 0; i < tops.size(); ++i) {
+            f << (i ? "," : "") << "[";
+            for (size_t j = 0; j < tops[i].size(); ++j) f << (j ? "," : "") << "[" << tops[i][j].id << "," << tops[i][j].logprob << "]";
+            f << "]";
+        }
+        f << "],\"prompt_s\":" << t_prompt << ",\"gen_s\":" << t_gen << "}\n";
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     try {
         const Args a = parse(argc, argv);
@@ -263,6 +466,8 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "model mapped in %.2f s, %zu tensors\n", now_s() - t0, m.file().tensors().size());
 
         if (a.check) return run_check(m, a, prompt);
+        if (!a.draft.empty()) return run_draft_eval(m, a, prompt);
+        if (!a.spec.empty()) return run_spec(m, a, vocab, prompt);
         if (a.check_prefill) return run_check_prefill(m, a, prompt);
 
         std::unique_ptr<ThreadPool> pool;

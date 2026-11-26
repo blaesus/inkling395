@@ -1,0 +1,35 @@
+#version 460
+// Greedy choice of each verified row: workgroup t (< the prompt step's n) writes the index of row t's largest
+// logit, the lowest index on a tie (as the host's argmax).
+//   a0 logits [T][u0]  a1 out [T] (uint)  a8 prompt step  u0 row length
+#include "common.glsl"
+#include "pstep.glsl"
+
+layout(local_size_x = 256) in;
+shared float bv[256];
+shared uint bi[256];
+
+void main() {
+    const uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    if (t >= PStep(pc.a[8]).n) return;
+    const uint len = pc.u[0];
+    F32 x = F32(pc.a[0] + uint64_t(t) * len * 4ul);
+    float best = -1.0 / 0.0;
+    uint arg = 0xffffffffu;
+    for (uint i = tid; i < len; i += 256u) {
+        const float v = x.v[i];
+        if (v > best) { best = v; arg = i; }   // i rises, so the first of equals stays
+    }
+    bv[tid] = best;
+    bi[tid] = arg;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            const float o = bv[tid + s];
+            const uint oi = bi[tid + s];
+            if (o > bv[tid] || (o == bv[tid] && oi < bi[tid])) { bv[tid] = o; bi[tid] = oi; }
+        }
+        barrier();
+    }
+    if (tid == 0) U32(pc.a[1]).v[t] = bi[0];
+}

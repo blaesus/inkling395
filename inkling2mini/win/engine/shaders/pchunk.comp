@@ -7,6 +7,8 @@
 //   4 CTRL     a4 = (a0 - tanh(a3) a0) + tanh(a2) a1 u0 width  (cur, msg, gain, forget)
 //   5 CONV     a thread a channel, walking the chunk: as conv.comp, with the history carried through the rows
 //              a0 cur [T][C]  a1 w  a2 hist  a3 out [T][C]  a4 dyn [T][heads*4] (0 none)  u0 C  u1 per head  u2 heads  f0 scale
+//              a5 (verify pass, 0 none): the history after each row t, at a5 + t * u3 floats, so a rejected draft
+//              can be rolled back to the state after the last accepted row
 //   6 KVSTORE  a thread an element: K/V row (pos0 + t), or mod ring; a0 k [T][1024]  a1 v  a2 Kc  a3 Vc  u0 width  u1 ring
 //   7 MOELIST  one workgroup: per-expert lists of the chunk's (t*8+k) entries, in token order
 //              a0 ids [T][8]  a1 offs [129]  a2 list
@@ -73,6 +75,10 @@ void main() {
             }
             dst.v[t * C + c] = (x3 + s) * pc.f[0];
             x0 = x1; x1 = x2; x2 = x3;
+            if (pc.a[5] != 0) {
+                F32 snap = F32(pc.a[5] + uint64_t(t) * pc.u[3] * 4ul);
+                snap.v[c * 3u] = x0; snap.v[c * 3u + 1u] = x1; snap.v[c * 3u + 2u] = x2;
+            }
         }
         hist.v[c * 3u] = x0; hist.v[c * 3u + 1u] = x1; hist.v[c * 3u + 2u] = x2;
     } else if (op == 6u) {

@@ -27,12 +27,17 @@ iGPU, running Windows 11 natively, with Vulkan compute and no ROCm. Started 2026
   at 41.2 / 39.8 tok/s, as fast as the GGUF and closer to the official weights than the GGUF is
   ([E26–E35](docs/experiments.md)).
 
+  Speculative decoding with the official drafter (`--spec <mtp.safetensors>`, official checkpoint): the drafter
+  proposes 3 tokens on the GPU (~10 ms) and one verify pass checks them, greedy-identical to plain decode. Long
+  prompt: exact **46.8 tok/s** (plain 32.1), `--dense-q8` **49.4** (43.1); a 130-token prompt with `--dense-q8`
+  **57.8** ([E37–E41](docs/experiments.md)).
+
   On AMD's driver 26.11.2 (2026-11-26). The older driver, 24.20.79.01, crashed llama.cpp's Vulkan matmuls
   ([E15–E22](docs/experiments.md)). The decode floor
   from the bytes is ~16 ms (~64 tok/s); at short context this engine is at 25.8 ms a token. `--profile` prints where
   the GPU time goes, per kernel group ([E11](docs/experiments.md)).
 - **Not yet** ([milestones](DESIGN.md#milestones)): decode and prompt tuning (M4), the tokenizer and chat template
-  (M5: prompts come in as token ids), and a server (M6). There is no vision and no drafter.
+  (M5: prompts come in as token ids), and a server (M6). There is no vision.
 
 ## How to use
 
@@ -51,6 +56,7 @@ build\inkling.exe --model ... --tokens-file build\l100k.tokens --ctx 100096 --n 
 build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --tokens ...              rem the official checkpoint
 build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --nvfp4-as-mxfp4 ...      rem its NVFP4 as MXFP4 (E29)
 build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --dense-q8 ...            rem dense weights as Q8_0 (E32)
+build\inkling.exe --model C:\Users\andys\models\inkling-2-mini-tm --dense-q8 --spec C:\Users\andys\models\inkling-2-mini-tm\mtp.safetensors ...   rem speculative (E41; --spec-width, --draft-cpu, --draft-compare)
 ```
 
 Needs the Vulkan SDK (glslc; `C:\VulkanSDK\1.4.363.1`), LLVM clang++ and VS Build Tools 2022, all installed on mss1.
@@ -71,8 +77,8 @@ python -I ref\compare.py out.json build\llama.json
 | [DESIGN.md](DESIGN.md) | target, budgets, decisions, milestones, risks |
 | [docs/model.md](docs/model.md) | the model's math as this engine computes it, the weight formats and the byte budget |
 | [docs/experiments.md](docs/experiments.md) | every run, failures included |
-| `engine/src/` | `gguf` (reader over a memory map), `official` (the safetensors checkpoint, imported as GGUF; `json.h`), `model` (shapes, binding, the 48-visit schedule), `cpu_ref`, `engine` (Vulkan host), `vocab` (decoding), `main` (CLI) |
-| `engine/shaders/` | the compute kernels (GLSL → SPIR-V). Decode: `gemv` (f32 / Q8_0 / IQ4_NL, expert-indexed), `attn_split` + `attn_merge` (split along the keys), `conv`, `mix`, `topk`, `rmsnorm`, `headnorm`, `kvstore`, `embed`, `ew`. Prompt chunks: `gemm_cm` (quantised, matrix units), `gemm` (f32), `pattn`, `prow` and `pchunk` (per-row and per-element ops) |
+| `engine/src/` | `gguf` (reader over a memory map), `official` (the safetensors checkpoint, imported as GGUF; `json.h`), `model` (shapes, binding, the 48-visit schedule), `cpu_ref`, `engine` (Vulkan host: decode, prompt chunks, the verify pass, the GPU drafter), `draft` (the drafter's file and its CPU reference), `vocab` (decoding), `main` (CLI) |
+| `engine/shaders/` | the compute kernels (GLSL → SPIR-V). Decode: `gemv` (f32 / Q8_0 / IQ4_NL, expert-indexed), `attn_split` + `attn_merge` (split along the keys), `conv`, `mix`, `topk`, `rmsnorm`, `headnorm`, `kvstore`, `embed`, `ew`. Prompt chunks: `gemm_cm` (quantised, matrix units), `gemm` (f32), `pattn`, `prow` and `pchunk` (per-row and per-element ops). Verify: `gemv` and `attn_split` in their row modes, `argmax`. Drafter: `draft` |
 | `ref/` | `llama_ref.py`, `compare.py`, `make_text.py` |
 | `tools/` | `gguf_dump.py` (header and tensor table, stdlib only), `sync.sh` |
 

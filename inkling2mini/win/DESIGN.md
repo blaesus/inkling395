@@ -46,7 +46,7 @@ experiments land, and the revision is recorded here.
    llama.cpp is the outside check.
 7. **Specialised.** Every shape is a compile-time constant (`model.h`). A file with other shapes, another
    architecture or a varying loop is refused at load, never guessed at.
-8. **Text only for now.** No vision; the drafter is M4c.
+8. **Text only for now.** No vision. The drafter (M4c) runs on the GPU beside the target.
 9. **Prompts in chunks of 512, one recorded command buffer a chunk** (M3). Matmuls are GEMMs, so each weight is read
    once a chunk. Experts run as one GEMM per expert over the tokens routed to it. Attention is a tiled
    online-softmax kernel. The SWA caches are rings of 1,024 + 512 rows, so a chunk never overwrites keys its own
@@ -66,7 +66,7 @@ experiments land, and the revision is recorded here.
 | M3 | Batched prompt processing (GEMM over a chunk of tokens, chunked attention), target ≥ 500 tok/s | **done** 2026-11-26 at **435 tok/s** (2,955 tokens), greedy-identical to llama.cpp; the last 15% to target moves to M4. 485 tok/s on driver 26.11.2 (E22) |
 | M4 | Decode toward the floor: fewer barriers, fused small ops, split-K attention for long contexts (30% of a token at 1.5k); prompt GEMM occupancy and GQA-shared prompt attention | split-K, GQA-shared decode attention **done** 2026-11-26 (E24, E31, E34: chunked online softmax, 256 splits; GGUF 40.2 tok/s at 3k, 24.7 at 100K); parallel topk / mix and host overlap (E33). Left: ~1,000 small stages a token, prompt attention at 100K (~120 tok/s) |
 | M4b | The official NVFP4 checkpoint (safetensors, FP4 E2M1 + FP8 scales) beside the GGUF, both profiled | **done** 2026-11-26 (E26–E33): exact NVFP4 / MXFP8 / BF16, greedy-identical to the CPU reference; 29.3 tok/s decode exact, 40.7 with `--dense-q8`; ~420–460 tok/s prompt. Activation quantisation not emulated |
-| M4c | Speculative decoding with the official drafter (`mtp.safetensors`, vLLM / SGLang "DSpark": 3 layers over a block of 8 attending to target features from visits 5, 23, 41 and the final norm, then a sequential RNN Markov head; 7 drafts and greedy verification). A verify pass reads ~4× one token's expert bytes (E35) | |
+| M4c | Speculative decoding with the official drafter (`mtp.safetensors`, vLLM / SGLang "DSpark": 3 layers over a block of 8 attending to target features from visits 5, 23, 41 and the final norm, then a sequential RNN Markov head; 7 drafts and greedy verification). A verify pass reads ~4× one token's expert bytes (E35) | **done** 2026-11-26 (E37–E41): verify pass at 2–8 rows and drafter both on the GPU, greedy-identical; width 4 default. Long prompt exact 32.1 → **46.8** tok/s, `--dense-q8` 43.1 → **49.4**; short prompt `--dense-q8` **57.8**. Left: the verify's expert union (~43% of it) is inherent; adaptive width |
 | M5 | Tokenizer (the `inkling2` pre-tokenizer and BPE merges) and the chat template, in the engine | |
 | M6 | An OpenAI-compatible server on mss1, reachable from the tailnet | |
 

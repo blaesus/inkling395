@@ -1,0 +1,316 @@
+#version 460
+// The official drafter (DSpark, mtp.safetensors) on the GPU; u7 selects. Rows are t < the step's n (a11, a
+// prompt step: pos0, n, then tokens), at position pos0 + t. Hidden rows are 2304 floats. draft.cpp is the CPU
+// reference of the same computation.
+//   0 MIXNORM  workgroup t: y[t] = rms(sum_k f_k x_k[t]) * w, x_k [T][2304] (k < 4), a0..a3 x, a4 w (f32), a5 y;
+//              u0 the row of x to read for every t (0xffffffff: row t; 0xfffffffe: the step's pad0), f0..f3 the tap weights
+//   1 QKROPE   workgroup (head, t): x[t][head] = rope(rms(x) * w) at pos0 + t; a0 x, a1 w (f32 [128]),
+//              u0 row stride (floats)
+//   2 KVSTORE  a thread an element: K[pos0 + t] = k[t], V[pos0 + t] = v[t] (f16, rows of 1024); a0 k, a1 v, a2 K, a3 V
+//   3 ATTN     workgroup (kv head g, t): the 3 query heads of g at row t over the context keys lo..pos0 - 1 (K/V
+//              f16) and the block's 8 keys (f32), every row seeing every block key; lo = pos0 - u0 (u0 = 0: 0).
+//              a0 q [8][3072]  a1 k [8][1024]  a2 v [8][1024]  a3 K  a4 V  a5 out [8][3072]  f0 scale
+//   4 SILUMUL  a thread an element: g[i] = silu(g[i]) * u[i], i < n * u0; a0 g, a1 u
+//   5 EMBED    workgroup t (< 8): row 0 = rms(embed(tokens[0])) * tok_norm, rows 1..7 the mask embedding;
+//              a0 quants (or bf16 rows)  a1 scales  a2 out [8][2304]  a3 tok_norm (f32)  a4 mask (f32)  u0 1 = BF16
+//              f0 eps
+//   6 FOLDW    once, at load; workgroup v (= u2 + y * 1024 + x, < u1): F[v] = head[v] . hidden_out (f16 [vocab][256]),
+//              c[v] = head[v] . hidden_out's bias, so that head . (h + hidden_out . lat + b) = base + F . lat + c.
+//              a0 head quants (or bf16 rows)  a1 scales  a2 hidden_out (bf16 [2304][256])  a3 its bias (f32)
+//              a4 F  a5 c (f32)  u0 1 = BF16 head
+//   7 CAT      a thread an element: y[t] = [h[t + 1], f] for t < n (rows of 4608); a0 h [8][2304], a1 f, a2 y
+//   8 MARKOV   one workgroup, step u0 (< the step's pad1, the drafts wanted): the recurrent head's state (draft.cpp).
+//              raw = ctx[u0] + W_sp . [state, w1[prev]], state' = sig(gate) state + (1 - sig(gate)) tanh(cand),
+//              latent = tanh(out). a0 state [256]  a1 drafts [8] (uint; prev = drafts[u0 - 1], or tokens[0] at
+//              u0 = 0)  a2 w1 (bf16 [vocab][256])  a3 W_sp (bf16 [768][512])  a4 ctx [7][768] (W_ctx . [h, f])
+//              a5 rnn bias (f32 [768])  a6 latent out [256]
+//   9 FOLDLOG  workgroup w (32 vocab rows, < u1 rows): logits[v] = base[u0][v] + F[v] . latent + c[v], each
+//              workgroup's best (the lowest id on ties) to partials a4 [w] (value, id). a0 latent  a1 base [7][u1]
+//              a2 F  a3 c; skipped past the step's pad1 as MARKOV
+//  10 BEST     one workgroup: drafts[u0] = the best of u1 partials (a4), the lowest id on ties; a1 drafts
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "common.glsl"
+#include "pstep.glsl"
+
+layout(local_size_x = 256) in;
+
+const uint E = 2304u, D = 128u, KVW = 1024u, HPG = 3u, CH = 64u, RANK = 256u;
+const float NEG = -1e30;
+
+shared float red[64];
+shared float sh[4608];
+shared vec4 qsh[HPG][D / 4u];
+shared float S[HPG][CH];
+shared float redm[16];
+shared float reds[16];
+shared vec4 osum[8][HPG][D / 4u];
+shared float cval[256];
+shared uint cid[256];
+
+float block_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint k = 0; k < gl_NumSubgroups; ++k) t += red[k];
+    barrier();
+    return t;
+}
+
+float bf(uint64_t base, uint i) {   // element i of a bf16 array
+    const uint w = U32(base).v[i >> 1];
+    return (i & 1u) != 0u ? bf16_hi(w) : bf16_lo(w);
+}
+
+// sin and cos of x = pos * f, reduced modulo 2 pi first (the GPU's sin and cos lose accuracy past a few hundred)
+vec2 sincos_red(float x) {
+    const float k = floor(x * 0.15915494309189535 + 0.5);
+    const float r = (x - k * 6.28125) - k * 0.0019353071795864769;
+    return vec2(sin(r), cos(r));
+}
+
+void main() {
+    PStep ps = PStep(pc.a[11]);
+    const uint n = ps.n;
+    const uint op = pc.u[7];
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (op == 0u) {
+        const uint t = gl_WorkGroupID.x;
+        if (t >= n) return;
+        const uint row = pc.u[0] == 0xffffffffu ? t : pc.u[0] == 0xfffffffeu ? ps.pad0 : pc.u[0];
+        float ss = 0.0;
+        for (uint i = tid; i < E; i += 256u) {
+            float v = 0.0;
+            for (uint k = 0; k < 4u; ++k) v += pc.f[k] * F32(pc.a[k] + uint64_t(row) * E * 4ul).v[i];
+            sh[i] = v;
+            ss += v * v;
+        }
+        ss = block_sum(ss);
+        const float inv = 1.0 / sqrt(ss / float(E) + 1e-6);
+        for (uint i = tid; i < E; i += 256u) F32(pc.a[5] + uint64_t(t) * E * 4ul).v[i] = sh[i] * inv * F32(pc.a[4]).v[i];
+    } else if (op == 1u) {
+        const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+        if (t >= n) return;
+        F32 x = F32(pc.a[0] + (uint64_t(t) * pc.u[0] + h * D) * 4ul);
+        const float v = tid < D ? x.v[tid] : 0.0;
+        const float ss = block_sum(v * v);
+        const float inv = 1.0 / sqrt(ss / float(D) + 1e-6);
+        if (tid < D) sh[tid] = v * inv * F32(pc.a[1]).v[tid];
+        barrier();
+        if (tid < D / 2u) {
+            const float pos = float(ps.pos0 + t);
+            const float f = exp2(-float(tid) / 64.0 * 19.931568569324174);   // theta^(-i / 64), theta = 1e6
+            const vec2 sc = sincos_red(pos * f);
+            const float a = sh[tid], b = sh[tid + 64u];
+            x.v[tid] = a * sc.y - b * sc.x;
+            x.v[tid + 64u] = b * sc.y + a * sc.x;
+        }
+    } else if (op == 2u) {
+        const uint i = gl_GlobalInvocationID.x;
+        if (i >= n * KVW) return;
+        const uint t = i / KVW, c = i % KVW;
+        const uint row = ps.pos0 + t;
+        H16(pc.a[2]).v[row * KVW + c] = float16_t(F32(pc.a[0]).v[i]);
+        H16(pc.a[3]).v[row * KVW + c] = float16_t(F32(pc.a[1]).v[i]);
+    } else if (op == 3u) {
+        const uint g = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+        if (t >= n) return;
+        const uint P = ps.pos0;
+        const uint lo = (pc.u[0] != 0u && P > pc.u[0]) ? P - pc.u[0] : 0u;
+        const uint nctx = P - lo, nk = nctx + 8u;
+        const uint h0 = g * HPG;
+        if (tid < HPG * (D / 4u)) qsh[tid / (D / 4u)][tid % (D / 4u)] = V4(pc.a[0]).v[(t * 24u + h0) * (D / 4u) + tid];
+        barrier();
+        H16V4 kc = H16V4(pc.a[3]);
+        H16V4 vc = H16V4(pc.a[4]);
+        V4 kb = V4(pc.a[1]);
+        V4 vb = V4(pc.a[2]);
+        const float scale = pc.f[0];
+        const uint kq = tid >> 2, qq = tid & 3u;
+        const uint hk = tid >> 6, kk = tid & (CH - 1u);
+        const uint dq = tid & 31u, kg = tid >> 5;
+        const uint per = max(1u, CH / gl_SubgroupSize);
+        vec3 m = vec3(NEG), l = vec3(0.0);
+        vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
+        for (uint c = 0; c < nk; c += CH) {
+            const uint j = c + kq;
+            vec3 d3 = vec3(0.0);
+            if (j < nk) {
+                for (uint k = 0; k < 8u; ++k) {
+                    const uint qk = qq * 8u + k;
+                    const vec4 kv = j < nctx ? vec4(kc.v[((lo + j) * KVW + g * D) / 4u + qk])
+                                             : kb.v[((j - nctx) * KVW + g * D) / 4u + qk];
+                    d3 += vec3(dot(kv, qsh[0][qk]), dot(kv, qsh[1][qk]), dot(kv, qsh[2][qk]));
+                }
+            }
+            d3 = subgroupClusteredAdd(d3, 4u) * scale;
+            if (qq == 0u) {
+                const vec3 sv = j < nk ? d3 : vec3(NEG);
+                S[0][kq] = sv.x; S[1][kq] = sv.y; S[2][kq] = sv.z;
+            }
+            barrier();
+            const float sk = hk < HPG ? S[hk][kk] : NEG;
+            const float smax = subgroupMax(sk);
+            if (subgroupElect()) redm[gl_SubgroupID] = smax;
+            barrier();
+            vec3 mn = m;
+            for (uint h = 0; h < HPG; ++h) for (uint e = 0; e < per; ++e) mn[h] = max(mn[h], redm[h * per + e]);
+            float pk = 0.0;
+            if (hk < HPG) { pk = exp(sk - mn[hk]); S[hk][kk] = pk; }
+            const float psum = subgroupAdd(pk);
+            if (subgroupElect()) reds[gl_SubgroupID] = psum;
+            barrier();
+            vec3 cs = vec3(0.0);
+            for (uint h = 0; h < HPG; ++h) for (uint e = 0; e < per; ++e) cs[h] += reds[h * per + e];
+            const vec3 alpha = exp(m - mn);
+            l = l * alpha + cs;
+            o0 *= alpha.x; o1 *= alpha.y; o2 *= alpha.z;
+            m = mn;
+            const uint cn = min(CH, nk - c);
+            for (uint k = kg; k < cn; k += 8u) {
+                const uint jj = c + k;
+                const vec4 vv = jj < nctx ? vec4(vc.v[((lo + jj) * KVW + g * D) / 4u + dq])
+                                          : vb.v[((jj - nctx) * KVW + g * D) / 4u + dq];
+                o0 += vv * S[0][k]; o1 += vv * S[1][k]; o2 += vv * S[2][k];
+            }
+            barrier();
+        }
+        osum[kg][0][dq] = o0;
+        osum[kg][1][dq] = o1;
+        osum[kg][2][dq] = o2;
+        barrier();
+        if (tid < HPG * (D / 4u)) {
+            const uint hh = tid / (D / 4u), q4 = tid % (D / 4u);
+            vec4 s4 = osum[0][hh][q4];
+            for (uint k = 1; k < 8u; ++k) s4 += osum[k][hh][q4];
+            V4(pc.a[5]).v[(t * 24u + h0 + hh) * (D / 4u) + q4] = s4 / l[hh];
+        }
+    } else if (op == 4u) {
+        const uint i = gl_GlobalInvocationID.x;
+        if (i >= n * pc.u[0]) return;
+        const float g = F32(pc.a[0]).v[i];
+        F32(pc.a[0]).v[i] = g / (1.0 + exp(-g)) * F32(pc.a[1]).v[i];
+    } else if (op == 5u) {
+        const uint t = gl_WorkGroupID.x;
+        F32 out_ = F32(pc.a[2] + uint64_t(t) * E * 4ul);
+        if (t != 0u) {
+            for (uint i = tid; i < E; i += 256u) out_.v[i] = F32(pc.a[4]).v[i];
+            return;
+        }
+        const uint tok = ps.tokens[0];
+        float ss = 0.0;
+        for (uint i = tid; i < E; i += 256u) {
+            float v;
+            if (pc.u[0] != 0u) {
+                v = bf(pc.a[0] + uint64_t(tok) * E * 2ul, i);
+            } else {
+                const uint w = U32(pc.a[0] + uint64_t(tok) * E).v[i >> 2];
+                v = float(H16(pc.a[1] + uint64_t(tok) * (E / 32u) * 2ul).v[i >> 5]) * float(unpack8(int(w))[i & 3u]);
+            }
+            sh[i] = v;
+            ss += v * v;
+        }
+        ss = block_sum(ss);
+        const float inv = 1.0 / sqrt(ss / float(E) + pc.f[0]);
+        for (uint i = tid; i < E; i += 256u) out_.v[i] = sh[i] * inv * F32(pc.a[3]).v[i];
+    } else if (op == 6u) {
+        const uint v = pc.u[2] + gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        if (v >= pc.u[1]) return;
+        float cs = 0.0;
+        for (uint i = tid; i < E; i += 256u) {
+            float x;
+            if (pc.u[0] != 0u) {
+                x = bf(pc.a[0] + uint64_t(v) * E * 2ul, i);
+            } else {
+                const uint w = U32(pc.a[0] + uint64_t(v) * E).v[i >> 2];
+                x = float(H16(pc.a[1] + uint64_t(v) * (E / 32u) * 2ul).v[i >> 5]) * float(unpack8(int(w))[i & 3u]);
+            }
+            sh[i] = x;
+            cs += x * F32(pc.a[3]).v[i];
+        }
+        cs = block_sum(cs);   // its barriers also publish sh
+        float acc = 0.0;
+        for (uint i = 0; i < E; ++i) acc += sh[i] * bf(pc.a[2], i * RANK + tid);
+        H16(pc.a[4] + uint64_t(v) * RANK * 2ul).v[tid] = float16_t(acc);
+        if (tid == 0u) F32(pc.a[5]).v[v] = cs;
+    } else if (op == 7u) {
+        const uint i = gl_GlobalInvocationID.x;
+        if (i >= n * 2u * E) return;
+        const uint t = i / (2u * E), c = i % (2u * E);
+        F32(pc.a[2]).v[i] = c < E ? F32(pc.a[0]).v[(t + 1u) * E + c] : F32(pc.a[1]).v[c - E];
+    } else if (op == 8u) {
+        const uint step = pc.u[0];
+        if (step >= ps.pad1) return;
+        F32 state = F32(pc.a[0]);
+        U32 drafts = U32(pc.a[1]);
+        const uint prev = step == 0u ? ps.tokens[0] : drafts.v[step - 1u];
+        // in = [state, w1[prev]] in sh[0..511]
+        for (uint i = tid; i < 2u * RANK; i += 256u)
+            sh[i] = i < RANK ? (step == 0u ? 0.0 : state.v[i]) : bf(pc.a[2] + uint64_t(prev) * RANK * 2ul, i - RANK);
+        barrier();
+        // raw[768] in sh[512..1279]
+        for (uint r = tid; r < 3u * RANK; r += 256u) {
+            float acc = F32(pc.a[4]).v[step * 3u * RANK + r] + F32(pc.a[5]).v[r];
+            const uint64_t wr = pc.a[3] + uint64_t(r) * 2u * RANK * 2ul;
+            for (uint k = 0; k < 2u * RANK; k += 2u) {
+                const uint w = U32(wr).v[k >> 1];
+                acc += bf16_lo(w) * sh[k] + bf16_hi(w) * sh[k + 1u];
+            }
+            sh[512u + r] = acc;
+        }
+        barrier();
+        const uint c = tid;
+        const float gt = 1.0 / (1.0 + exp(-sh[512u + c]));
+        state.v[c] = sh[c] * gt + (1.0 - gt) * tanh_s(sh[512u + RANK + c]);
+        F32(pc.a[6]).v[c] = tanh_s(sh[512u + 2u * RANK + c]);
+    } else if (op == 9u) {
+        if (pc.u[0] >= ps.pad1) return;
+        sh[tid] = F32(pc.a[0]).v[tid];
+        barrier();
+        const uint r = tid >> 3, lane = tid & 7u;
+        const uint v = gl_WorkGroupID.x * 32u + r;
+        float val = NEG;
+        if (v < pc.u[1]) {
+            H16V4 f = H16V4(pc.a[2]);
+            const uint b4 = (v * RANK + lane * 32u) / 4u;
+            float d = 0.0;
+            for (uint j = 0; j < 8u; ++j) {
+                const vec4 q = vec4(f.v[b4 + j]);
+                const uint k = lane * 32u + j * 4u;
+                d += q.x * sh[k] + q.y * sh[k + 1u] + q.z * sh[k + 2u] + q.w * sh[k + 3u];
+            }
+            d = subgroupClusteredAdd(d, 8u);
+            val = F32(pc.a[1]).v[pc.u[0] * pc.u[1] + v] + F32(pc.a[3]).v[v] + d;
+        }
+        if (lane == 0u) { cval[r] = val; cid[r] = v; }
+        barrier();
+        if (tid == 0u) {
+            float B = NEG;
+            uint A = 0xffffffffu;
+            for (uint k = 0; k < 32u; ++k) if (cval[k] > B) { B = cval[k]; A = cid[k]; }   // ids rise: the first stays
+            F32(pc.a[4]).v[2u * gl_WorkGroupID.x] = B;
+            U32(pc.a[4]).v[2u * gl_WorkGroupID.x + 1u] = A;
+        }
+    } else if (op == 10u) {
+        if (pc.u[0] >= ps.pad1) return;
+        float B = NEG;
+        uint A = 0xffffffffu;
+        for (uint w = tid; w < pc.u[1]; w += 256u) {   // w rises within a thread, so ids do
+            const float x = F32(pc.a[4]).v[2u * w];
+            if (x > B) { B = x; A = U32(pc.a[4]).v[2u * w + 1u]; }
+        }
+        cval[tid] = B;
+        cid[tid] = A;
+        barrier();
+        for (uint s2 = 128u; s2 > 0u; s2 >>= 1) {
+            if (tid < s2) {
+                const float o = cval[tid + s2];
+                const uint oi = cid[tid + s2];
+                if (o > cval[tid] || (o == cval[tid] && oi < cid[tid])) { cval[tid] = o; cid[tid] = oi; }
+            }
+            barrier();
+        }
+        if (tid == 0u) U32(pc.a[1]).v[pc.u[0]] = cid[0];
+    }
+}

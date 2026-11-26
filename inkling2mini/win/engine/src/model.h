@@ -44,6 +44,10 @@ constexpr int kConvOffV    = kKvDim;
 constexpr int kConvOffAttn = 2 * kKvDim;
 constexpr int kConvOffFfn  = 2 * kKvDim + kEmbd;
 constexpr int kConvChannels = 2 * kKvDim + 2 * kEmbd;   // 6656
+// what the official drafter (mtp.safetensors) reads of the target: the inputs of visits 5, 23, 41, then the
+// final-norm output
+constexpr int kDraftTaps = 4;
+constexpr int kDraftTapVisits[kDraftTaps - 1] = {5, 23, 41};
 
 struct HParams {
     float rms_eps        = 1e-6f;

@@ -12,8 +12,12 @@
 //   a6 partials [24][splits][2 + 128]  a8 step
 //   u0 SWA window (0 = full)  u2 heads per kv head (3)  u3 ring rows (0 = linear)  u4 splits
 //   f0 kq scale
+// The verify pass (u5 != 0): up to 8 query positions, grid x = 8 x the kv heads with the position fastest, so the
+// positions' workgroups over the same keys run together and share them through the cache. Position t (< the
+// prompt step's n, a9) is at pos0 + t; q, r, sinks and the partials are [T][...] of the shapes above.
 #extension GL_KHR_shader_subgroup_clustered : require
 #include "common.glsl"
+#include "pstep.glsl"
 #include "attn_split.glsl"
 
 layout(local_size_x = 256) in;
@@ -35,10 +39,18 @@ shared float reds[16];
 shared vec4 osum[8][HPG][D / 4u];
 
 void main() {
-    const uint g = gl_WorkGroupID.x;
+    uint g = gl_WorkGroupID.x, t = 0u, pos;
     const uint s = gl_WorkGroupID.y;
     const uint tid = gl_LocalInvocationID.x;
-    const uint pos = Step(pc.a[8]).pos;
+    if (pc.u[5] != 0u) {
+        t = g % 8u;
+        g = g / 8u;
+        if (t >= PStep(pc.a[9]).n) return;
+        pos = PStep(pc.a[9]).pos0 + t;
+    } else {
+        pos = Step(pc.a[8]).pos;
+    }
+    const uint64_t qo = uint64_t(t) * 24u * D * 4u, ro = uint64_t(t) * 24u * NREL * 4u, so = uint64_t(t) * 24u * 4u;
     const uint splits = pc.u[4];
     uint lo, n, len;
     split_keys(pos, pc.u[0], splits, lo, n, len);
@@ -47,9 +59,9 @@ void main() {
     const uint j1 = min(n, j0 + len);
     const uint h0 = g * HPG;
 
-    if (tid < HPG * (D / 4u)) qsh[tid / (D / 4u)][tid % (D / 4u)] = V4(pc.a[0]).v[h0 * (D / 4u) + tid];
-    if (tid < HPG * NREL) rsh[tid / NREL][tid % NREL] = F32(pc.a[1]).v[h0 * NREL + tid];
-    if (tid < HPG) sinksh[tid] = F32(pc.a[2]).v[h0 + tid];
+    if (tid < HPG * (D / 4u)) qsh[tid / (D / 4u)][tid % (D / 4u)] = V4(pc.a[0] + qo).v[h0 * (D / 4u) + tid];
+    if (tid < HPG * NREL) rsh[tid / NREL][tid % NREL] = F32(pc.a[1] + ro).v[h0 * NREL + tid];
+    if (tid < HPG) sinksh[tid] = F32(pc.a[2] + so).v[h0 + tid];
     barrier();
 
     H16V4 kc = H16V4(pc.a[4]);
@@ -123,7 +135,7 @@ void main() {
     osum[kg][1][dq] = o1;
     osum[kg][2][dq] = o2;
     barrier();
-    F32 part = F32(pc.a[6]);
+    F32 part = F32(pc.a[6] + uint64_t(t) * 24u * splits * (2u + D) * 4u);
     if (tid < HPG * (D / 4u)) {
         const uint hh = tid / (D / 4u), q4 = tid % (D / 4u);
         vec4 t = osum[0][hh][q4];

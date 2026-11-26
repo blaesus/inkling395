@@ -177,6 +177,7 @@ CpuRef::Vec CpuRef::layer(const Visit & vis, int ip, const Vec & cur, std::vecto
     const int slot = vis.slot;
     const bool swa = L.swa;
     const HParams & hp = m_.hp;
+    if (tr) tr("visit_in", vi, cur.data(), kEmbd);
 
     // attention inputs: one mix for SWA layers, one each for q, k, v in full-attention layers
     Vec in[3] = {cur, cur, cur};

@@ -154,5 +154,23 @@ grow with context on the 8 full-attention visits (f16: 4 KB a position each) and
 
 ## What is left out
 
-The vision encoder (`mmproj`, or `model.visual.*`), the MTP / DSpark drafter (`mtp.safetensors`), image input, and
-the official recipe's activation quantisation.
+The vision encoder (`mmproj`, or `model.visual.*`), image input, and the official recipe's activation quantisation.
+
+## The drafter (`mtp.safetensors`, DSpark)
+
+Checked against vLLM's `dspark.py`; `draft.cpp` is the reference, `draft.comp` the GPU version (E37, E41).
+
+- **Taps.** For every committed token: the inputs of visits 5, 23 and 41 and the final-norm output (4 × 2304).
+- **Context.** Per drafter layer l: `c = rms(Σ_k α[l][k] tap_k) · dflare_norm`, with `α = softmax(fuse_weight)`
+  per row; `K_ctx = rope(rms_head(k_proj_ctx · c) · k_norm_ctx)`, `V_ctx = v_proj_ctx · c`, at the token's position.
+- **Block.** At position P (the next one): row 0 is `rms(embed(anchor)) · tok_norm`, rows 1..7 `mask_embed`, at
+  P..P+7. Three pre-norm layers (attention, then a SiLU MLP of 9,216; `post_attention_layernorm` is the pre-MLP
+  norm). Attention is bidirectional within the block and sees the context; layers 0 and 2 are local (the 1,024
+  positions before P). `h = rms(x) · norm`.
+- **Recurrent head.** `f = rms(Σ_k α[3][k] tap_k(last token)) · markov_head.dflare_norm`. Step i (row i + 1, the
+  previous token `prev`, the anchor first, state s = 0): `[g, n, o] = rnn_proj · [s, w1[prev], h_{i+1}, f] + b`,
+  `s ← σ(g) s + (1 − σ(g)) tanh(n)`, `latent = tanh(o)`, logits = `head · (h_{i+1} + hidden_out · latent + b_ho)`
+  (softcap after, so the argmax is the raw logits'). The GPU writes this as `head · h + F · latent + c` with
+  `F = head · hidden_out` and `c = head · b_ho` built at load. `logits_mup_width_multiplier` is not used.
+- **Verification.** The target takes the anchor and W − 1 drafts in one pass; drafts are accepted while they equal
+  the target's greedy choice, and the target's choice after the last accepted one is the next anchor.

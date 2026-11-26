@@ -11,7 +11,8 @@ namespace ink {
 class Engine {
 public:
     // profile: GPU timestamps at every stage, summed per kernel group; report() prints them
-    Engine(const Model & m, int max_ctx, bool profile = false);
+    // draft: the official drafter's weights (mtp.safetensors), to run it on the GPU (draft())
+    Engine(const Model & m, int max_ctx, bool profile = false, const std::string & draft = "");
     void report();
     ~Engine();
     void reset();
@@ -22,8 +23,26 @@ public:
     // wait blocks until it is done and fills logits. Nothing else may be called in between.
     void submit(int token);
     void wait(std::vector<float> & logits);
-    // run a prompt at the next positions, in chunks (batched matmuls); logits gets the last token's
-    void prefill(const std::vector<int> & tokens, std::vector<float> & logits);
+    // the drafter's features of a token at pos: [kDraftTaps][kEmbd], the visit 5, 23, 41 inputs, then the
+    // final-norm output
+    using Taps = std::function<void(int pos, const float * taps)>;
+    // run a prompt at the next positions, in chunks (batched matmuls); logits gets the last token's, and taps
+    // (if given) every token's features
+    void prefill(const std::vector<int> & tokens, std::vector<float> & logits, const Taps & taps = {});
+    // speculative decoding's verify pass: tokens (1 to 8: the last committed token's successor, then drafts)
+    // at the next positions as one block. argmax[i] is the greedy token after tokens[i]. The position does not
+    // move until accept, which must come before anything else.
+    void verify(const std::vector<int> & tokens, std::vector<int> & argmax);
+    // keep the first k tokens of the last verify (1 <= k <= its count): the position moves by k and the
+    // convolution histories go back to after token k - 1; taps (if given) gets each kept token's features
+    void accept(int k, const Taps & taps = {});
+    // the last verify's logits of row i, kVocab values (until the next verify)
+    const float * verify_logits(int row) const;
+    // the drafter (loaded at construction): the width - 1 tokens it proposes after anchor, which is to go at the
+    // next position. Its context comes from every prefilled or accepted token.
+    void draft(int anchor, int width, std::vector<int> & drafts);
+    // after draft (for --draft-compare): the block's final hidden rows [8][kEmbd]
+    void draft_hidden(std::vector<float> & h);
     // after a prefill: the last chunk's layer outputs (l_out) and expert ids (moe_ids), per visit and row
     using Trace2 = std::function<void(const char * name, int visit, int row, const float * data, int n)>;
     void prefill_debug(const Trace2 & tr);

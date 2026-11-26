@@ -9,8 +9,14 @@
 //   a0 quants (or f32 / bf16 rows)  a1 scales  a2 x  a3 y  a4 expert ids (uint per z, 0 = none)
 //   a5 quant bytes per expert  a6 scale bytes per expert  a7 NVFP4 global scales [experts] (0 = none)
 //   u0 n_in  u1 n_out  u2 x stride per z (floats)  u3 y stride per z (floats)  u4 accumulate into y
+// The verify pass (u5 = 1): the workgroups go vector-fastest (z = id % u6, row block = id / u6, the id over
+// the grid's x and y), so the up-to-8 vectors of a row block run back to back and all but the first find
+// its weights in the last-level cache: a block of 8 tokens reads each weight from memory about once.
+//   Dense (a8 = 0): vector z < the prompt step's n (a9). Experts (a8 = list, MOELIST's order: an expert's
+//   entries adjacent): entry j = list[z], z < n * 8; expert ids[j] (a4), x row u7 ? j : j / 8, y row j.
 #extension GL_KHR_shader_subgroup_clustered : require
 #include "common.glsl"
+#include "pstep.glsl"
 
 layout(constant_id = 0) const uint FMT = 1;
 const uint LPR = FMT == 4 ? 32u : 64u;   // lanes a row
@@ -25,8 +31,28 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint rloc = tid / LPR;
     const uint lane = tid % LPR;
-    const uint row = gl_WorkGroupID.x * RPW + rloc;
-    const uint z = gl_WorkGroupID.y;
+    uint rb = gl_WorkGroupID.x, z = gl_WorkGroupID.y;
+    uint e = 0u, xrow, yrow;
+    if (pc.u[5] != 0u) {
+        const uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        z = id % pc.u[6];
+        rb = id / pc.u[6];
+        const uint n = PStep(pc.a[9]).n;
+        if (pc.a[8] == 0) {
+            if (z >= n) return;
+            xrow = z; yrow = z;
+        } else {
+            if (z >= n * 8u) return;
+            const uint j = U32(pc.a[8]).v[z];
+            e = U32(pc.a[4]).v[j];
+            xrow = pc.u[7] != 0u ? j : j / 8u;
+            yrow = j;
+        }
+    } else {
+        e = pc.a[4] != 0 ? U32(pc.a[4]).v[z] : 0u;
+        xrow = z; yrow = z;
+    }
+    const uint row = rb * RPW + rloc;
     const uint n_in = pc.u[0];
     const uint n_out = pc.u[1];
 
@@ -38,8 +64,7 @@ void main() {
     if (FMT == 4 || FMT == 5) e4[tid] = e4m3_to_f32(tid);
     barrier();
 
-    const uint e = pc.a[4] != 0 ? U32(pc.a[4]).v[z] : 0u;
-    V4 x = V4(pc.a[2] + uint64_t(z) * pc.u[2] * 4ul);
+    V4 x = V4(pc.a[2] + uint64_t(xrow) * pc.u[2] * 4ul);
     float acc = 0.0;
     if (row < n_out) {
         if (FMT == 0) {
@@ -121,7 +146,7 @@ void main() {
     }
     if (lane == 0 && row < n_out) {
         if (FMT == 4 && pc.a[7] != 0) t *= F32(pc.a[7]).v[e];
-        F32 y = F32(pc.a[3] + uint64_t(z) * pc.u[3] * 4ul);
+        F32 y = F32(pc.a[3] + uint64_t(yrow) * pc.u[3] * 4ul);
         if (pc.u[4] != 0) t += y.v[row];
         y.v[row] = t;
     }
