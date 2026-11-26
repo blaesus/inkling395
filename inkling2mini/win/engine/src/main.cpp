@@ -18,6 +18,7 @@
 #include "vocab.h"
 
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -28,6 +29,7 @@ namespace {
 
 struct Args {
     std::string model, json, tokens, tokens_file, backend = "gpu";
+    std::string routes;     // --routes FILE: each generated token's 8 expert ids at every visit, a line a token
     int n = 32, top = 5, ctx = 4096;
     bool check = false, check_prefill = false, quiet = false, serial = false, profile = false;
     OfficialOptions off;    // --nvfp4-as-mxfp4, --dense-q8 (gguf.h)
@@ -48,6 +50,7 @@ Args parse(int argc, char ** argv) {
         else if (k == "--top") a.top = std::stoi(next());
         else if (k == "--ctx") a.ctx = std::stoi(next());
         else if (k == "--json") a.json = next();
+        else if (k == "--routes") a.routes = next();
         else if (k == "--backend") a.backend = next();
         else if (k == "--check") a.check = true;
         else if (k == "--check-prefill") a.check_prefill = true;
@@ -289,12 +292,22 @@ int main(int argc, char ** argv) {
         // the GPU starts the next token as soon as the argmax is known; the top log-probabilities of the
         // previous logits are worked out while it runs (top_k breaks ties to the lower id, as argmax does)
         std::vector<float> prev;
+        std::ofstream routes_out;
+        if (!a.routes.empty()) routes_out.open(a.routes);
         for (int i = 0; i < a.n; ++i) {
             const int next = argmax(logits);
             out.push_back(next);
             if (!a.quiet) { std::printf("%s", vocab.piece(next).c_str()); std::fflush(stdout); }
             if (uint32_t(next) == m.hp.eos || i + 1 == a.n) { tops.push_back(top_k(logits, std::max(1, a.top))); break; }
-            if (eng) {
+            if (eng && !a.routes.empty()) {   // the traced step reads back every intermediate: slow, sync
+                tops.push_back(top_k(logits, std::max(1, a.top)));
+                std::string line;
+                eng->step(next, logits, [&](const char * name, int vi, const float * d, int n) {
+                    if (std::strcmp(name, "moe_ids") != 0) return;
+                    for (int j = 0; j < n; ++j) line += std::to_string(vi) + ":" + std::to_string(int(d[j])) + " ";
+                });
+                routes_out << line << "\n";
+            } else if (eng) {
                 prev.swap(logits);
                 eng->submit(next);
                 tops.push_back(top_k(prev, std::max(1, a.top)));

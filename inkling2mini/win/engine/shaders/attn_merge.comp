@@ -1,18 +1,24 @@
 #version 460
 // Combine attn_split.comp's partials into each head's output, with the zero sink logit:
 //   M = max(0, m_s),  out = sum_s exp(m_s - M) o_s / (exp(-M) + sum_s exp(m_s - M) l_s)
-// A workgroup a head, a thread an output element.
-//   a0 partials [24][splits][2 + 128]  a1 out [24][128]  a8 step  u0 SWA window  u4 splits
+// A workgroup a head and 32 output elements (grid y = 4); its 8 groups of 32 threads each take every eighth partial,
+// with the weights exp(m_s - M) worked out once into shared memory.
+//   a0 partials [24][splits][2 + 128]  a1 out [24][128]  a8 step  u0 SWA window  u4 splits (<= 256)
 #include "common.glsl"
 #include "attn_split.glsl"
 
-layout(local_size_x = 128) in;
+layout(local_size_x = 256) in;
 
 const uint D = 128u;
+shared float w[256];
+shared float red[16];
+shared float osum[8][32];
 
 void main() {
     const uint h = gl_WorkGroupID.x;
-    const uint d = gl_LocalInvocationID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint d = gl_WorkGroupID.y * 32u + (tid & 31u);
+    const uint grp = tid >> 5;
     const uint pos = Step(pc.a[8]).pos;
     const uint splits = pc.u[4];
     uint lo, n, len;
@@ -20,14 +26,32 @@ void main() {
     const uint used = (n + len - 1u) / len;
     F32 part = F32(pc.a[0]);
     const uint b0 = h * splits * (2u + D);
-    float M = 0.0;
-    for (uint s = 0; s < used; ++s) M = max(M, part.v[b0 + s * (2u + D)]);
-    float l = exp(-M), o = 0.0;
-    for (uint s = 0; s < used; ++s) {
-        const uint b = b0 + s * (2u + D);
-        const float w = exp(part.v[b] - M);
-        l += w * part.v[b + 1u];
-        o += w * part.v[b + 2u + d];
+
+    const float ms = tid < used ? part.v[b0 + tid * (2u + D)] : 0.0;   // 0 is the sink's logit
+    float M = subgroupMax(ms);
+    if (subgroupElect()) red[gl_SubgroupID] = M;
+    barrier();
+    M = 0.0;
+    for (uint k = 0; k < gl_NumSubgroups; ++k) M = max(M, red[k]);
+    barrier();
+    float ls = 0.0;
+    if (tid < used) {
+        w[tid] = exp(ms - M);
+        ls = w[tid] * part.v[b0 + tid * (2u + D) + 1u];
     }
-    F32(pc.a[1]).v[h * D + d] = o / l;
+    ls = subgroupAdd(ls);
+    if (subgroupElect()) red[gl_SubgroupID] = ls;
+    barrier();
+    float l = exp(-M);
+    for (uint k = 0; k < gl_NumSubgroups; ++k) l += red[k];
+
+    float o = 0.0;
+    for (uint s = grp; s < used; s += 8u) o += w[s] * part.v[b0 + s * (2u + D) + 2u + d];
+    osum[grp][tid & 31u] = o;
+    barrier();
+    if (tid < 32u) {
+        float t = 0.0;
+        for (uint k = 0; k < 8u; ++k) t += osum[k][tid];
+        F32(pc.a[1]).v[h * D + d] = t / l;
+    }
 }

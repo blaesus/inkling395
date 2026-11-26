@@ -6,7 +6,8 @@
 // The keys (positions lo..pos, n of them) are cut into ranges of L = max(kMin, ceil(n / splits)); workgroups past
 // the last range return at once, so the grid can be sized for the longest context. A range is walked in chunks of
 // 64 keys with an online softmax: four threads a key for the scores (a quarter of the row each, so a K row is one
-// coalesced 256-byte read), the chunk's scores and weights in shared memory, then a thread a V element.
+// coalesced 256-byte read), the chunk's scores and weights in shared memory, then for V a thread four elements
+// (one 8-byte read) and every eighth key of the chunk, the eight key groups summed at the end.
 //   a0 q [24][128]  a1 r [24][16]  a2 sinks [24]  a3 rel_bias [1024][16]  a4 K cache  a5 V cache
 //   a6 partials [24][splits][2 + 128]  a8 step
 //   u0 SWA window (0 = full)  u2 heads per kv head (3)  u3 ring rows (0 = linear)  u4 splits
@@ -31,7 +32,7 @@ shared float sinksh[HPG];
 shared float S[HPG][CH];      // a chunk's scores, then its weights exp(s - m)
 shared float redm[16];
 shared float reds[16];
-shared float osum[2][HPG][D];
+shared vec4 osum[8][HPG][D / 4u];
 
 void main() {
     const uint g = gl_WorkGroupID.x;
@@ -52,16 +53,17 @@ void main() {
     barrier();
 
     H16V4 kc = H16V4(pc.a[4]);
-    H16 vc = H16(pc.a[5]);
+    H16V4 vc = H16V4(pc.a[5]);
     F32 rb = F32(pc.a[3]);
     const float scale = pc.f[0];
     const uint ring = pc.u[3];
     const uint kq = tid >> 2, qq = tid & 3u;          // scores: key, quarter of the row
     const uint hk = tid >> 6, kk = tid & (CH - 1u);   // weights: head (3 = idle), key
-    const uint i = tid & (D - 1u), half_ = tid >> 7;  // values: element, which half of the keys
+    const uint dq = tid & 31u, kg = tid >> 5;         // values: element quad, key group (every eighth key)
     const uint per = max(1u, CH / gl_SubgroupSize);   // subgroups a head in the weights step
 
-    vec3 m = vec3(NEG), l = vec3(0.0), o = vec3(0.0);
+    vec3 m = vec3(NEG), l = vec3(0.0);
+    vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0);
     for (uint c = j0; c < j1; c += CH) {
         const uint j = c + kq;
         vec3 part3 = vec3(0.0);
@@ -105,26 +107,29 @@ void main() {
         for (uint h = 0; h < HPG; ++h) for (uint e = 0; e < per; ++e) cs[h] += reds[h * per + e];
         const vec3 alpha = exp(m - mn);
         l = l * alpha + cs;
-        o *= alpha;
+        o0 *= alpha.x; o1 *= alpha.y; o2 *= alpha.z;
         m = mn;
         const uint cn = min(CH, j1 - c);
-        for (uint k = half_; k < cn; k += 2u) {
+        for (uint k = kg; k < cn; k += 8u) {
             const uint p = lo + c + k;
             const uint row = ring != 0u ? p % ring : p;
-            o += float(vc.v[row * KVW + g * D + i]) * vec3(S[0][k], S[1][k], S[2][k]);
+            const vec4 vv = vec4(vc.v[(row * KVW + g * D) / 4u + dq]);
+            o0 += vv * S[0][k]; o1 += vv * S[1][k]; o2 += vv * S[2][k];
         }
         barrier();   // S, redm, reds are rewritten by the next chunk
     }
 
-    osum[half_][0][i] = o.x;
-    osum[half_][1][i] = o.y;
-    osum[half_][2][i] = o.z;
+    osum[kg][0][dq] = o0;
+    osum[kg][1][dq] = o1;
+    osum[kg][2][dq] = o2;
     barrier();
     F32 part = F32(pc.a[6]);
-    for (uint t = tid; t < HPG * D; t += 256u) {
-        const uint hh = t / D, d = t % D;
-        const uint b = ((h0 + hh) * splits + s) * (2u + D);
-        part.v[b + 2u + d] = osum[0][hh][d] + osum[1][hh][d];
+    if (tid < HPG * (D / 4u)) {
+        const uint hh = tid / (D / 4u), q4 = tid % (D / 4u);
+        vec4 t = osum[0][hh][q4];
+        for (uint k = 1; k < 8u; ++k) t += osum[k][hh][q4];
+        const uint b = ((h0 + hh) * splits + s) * (2u + D) + 2u + q4 * 4u;
+        part.v[b] = t.x; part.v[b + 1u] = t.y; part.v[b + 2u] = t.z; part.v[b + 3u] = t.w;
     }
     if (tid < HPG) {
         const uint b = ((h0 + tid) * splits + s) * (2u + D);

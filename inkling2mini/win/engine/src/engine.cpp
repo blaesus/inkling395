@@ -61,8 +61,8 @@ std::vector<uint32_t> read_spv(const std::string & path) {
 // never overwrite ones its earliest query still needs (window + chunk - 1 positions are live at once).
 constexpr int kChunk = 512;
 constexpr int kRing = kWindow + kChunk;
-// decode attention: key ranges a kv head (attn_split.comp), sized so 8 x 64 workgroups cover a long context
-constexpr int kAttnSplits = 64;
+// decode attention: key ranges a kv head (attn_split.comp), up to 8 x 256 workgroups (attn_merge takes <= 256)
+constexpr int kAttnSplits = 256;
 constexpr uint32_t kBatchFrom = 4;   // measured on mss1: 2 tokens 0.13 s batched / 0.08 s serial, 4: 0.16 / 0.17
 
 struct GTensor {
@@ -774,7 +774,7 @@ struct Engine::Impl {
             Push p;
             p.a[0] = attn_part; p.a[1] = attn_raw; p.a[8] = step_addr;
             p.u[0] = swa ? kWindow : 0; p.u[4] = kAttnSplits;
-            dispatch("attn_merge", p, kHeads);
+            dispatch("attn_merge", p, kHeads, kHeadDim / 32);
         }
         barrier();
         const uint64_t attn = act(kQDim);
